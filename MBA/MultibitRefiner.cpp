@@ -166,7 +166,7 @@ MultibitRefiner::trySimplifyXor(uint64_t constantOffset,
           uint64_t adjustedConstant = moduloMask & (constantOffset - multiplied);
           coeffToMask.erase(coeffA);
           coeffToMask.erase(inverse);
-          static XorResult result;
+          static thread_local XorResult result; // returned by pointer
           result.adjustedConstant = adjustedConstant;
           result.coeff = inverse;
           result.xorMask = maskA;

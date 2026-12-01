@@ -198,11 +198,15 @@ int runExternal(const std::string &cmdLine, int timeoutSec, std::string &output,
 
 // The vendored GAMBA scripts require numpy; probe the candidate interpreters
 // and cache the first one that can import numpy. Returns "" if none works.
-const std::string &findPythonWithNumpy() {
-  static std::string cached = "UNPROBED";
-  if (cached != "UNPROBED")
-    return cached;
+static std::string probePythonWithNumpy();
 
+const std::string &findPythonWithNumpy() {
+  // Probed once; a function-local static is initialized thread-safely.
+  static const std::string cached = probePythonWithNumpy();
+  return cached;
+}
+
+static std::string probePythonWithNumpy() {
   std::vector<std::string> candidates;
   std::string pp = PythonPath.getValue();
   if (!pp.empty())
@@ -222,8 +226,7 @@ const std::string &findPythonWithNumpy() {
       break;
     }
   }
-  cached = found.empty() ? std::string("NONE") : found;
-  return cached;
+  return found.empty() ? std::string("NONE") : found;
 }
 
 // ------------------------------------------------------------- expression info
@@ -632,7 +635,8 @@ static bool TrySelectedSimplifierImpl(const std::string &Expr, std::string &Simp
 // process. Also makes runs agree: the general route is wall-clock bounded.
 bool TrySelectedSimplifier(const std::string &Expr, std::string &SimpMBA,
                            int bitWidth, bool useZ3, bool autoFallback) {
-  static std::unordered_map<std::string, std::pair<bool, std::string>> Memo;
+  // Per thread: simplify() may run on several threads at once.
+  static thread_local std::unordered_map<std::string, std::pair<bool, std::string>> Memo;
   std::string Key = std::to_string(bitWidth) + (useZ3 ? "z" : "-") +
                     (autoFallback ? "a" : "-") + "|" + Expr;
   auto It = Memo.find(Key);

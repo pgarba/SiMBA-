@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdio.h>
+#include <atomic>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -1232,9 +1233,9 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
                 }
                 stackAP.push_back(Result.simplify());
               } else {
-                static unsigned PowCounter = 0;
+                static std::atomic<unsigned> PowCounter{0}; // unique across threads
                 std::string Name = "__pow_unmodelled_" +
-                                   std::to_string(PowCounter++);
+                                   std::to_string(PowCounter.fetch_add(1));
                 stackAP.push_back(Z3Ctx.bv_const(Name.c_str(), BitWidth));
               }
             } break;

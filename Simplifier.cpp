@@ -11,6 +11,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <math.h>
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -60,7 +61,7 @@ cl::opt<bool> EnableMod(
     cl::desc("Enable modulo reduction of constants in GAMBA"),
     cl::value_desc("enable-mod-red"), cl::init(false), cl::cat(SiMBAOpt));
 
-static bool WarnOnce = false;
+static std::atomic<bool> WarnOnce{false};
 
 namespace LSiMBA {
 Simplifier::Simplifier(int bitCount, bool runParallel, const std::string &expr)
@@ -204,10 +205,8 @@ bool Simplifier::external_simplifier(
     const llvm::StringRef ExternalSimplifierPath, int BitWidth, bool Debug) {
   // >> is not supported
   if (!EnableSHR && expr.find(">>") != std::string::npos) {
-    if (Debug && !WarnOnce) {
+    if (Debug && !WarnOnce.exchange(true))
       outs() << "[!] '>>' operator not supported!\n";
-      WarnOnce = true;
-    }
     return false;
   }
 

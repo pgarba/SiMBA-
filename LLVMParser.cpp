@@ -130,8 +130,8 @@ using namespace std;
 using namespace std::chrono;
 
 // Z3Prover.cpp: work-budget divisor and verdict of the last prove().
-extern unsigned ProverRlimitDivisor;
-extern int LastProveVerdict;
+extern thread_local unsigned ProverRlimitDivisor;
+extern thread_local int LastProveVerdict;
 
 // Global z3 context to speed to things
 z3::context *Z3CtxGlobal = nullptr;

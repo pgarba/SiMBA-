@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <tuple>
 
 #include "ShuttingYard.h"
@@ -54,7 +56,12 @@ llvm::cl::opt<bool> AcceptUnknown(
 // corrupts Z3's heap, which then surfaces much later and somewhere else
 // entirely - typically an access violation inside Z3_inc_ref, or inside
 // Z3_del_context on the next context teardown.
-z3::solver *Solver = nullptr;
+//
+// Thread safety: simplify() may run on several threads at once (an MLIR pass
+// manager simplifies functions in parallel), and a Z3 context or solver must
+// not be used by two threads at the same time. So the cached solver, the
+// prover's context and the per-check verdict/budget are per thread.
+thread_local z3::solver *Solver = nullptr;
 
 // Global Z3 context for proveReplacement(). Creating a fresh z3::context per
 // call is expensive (it allocates the Z3 kernel, sorts, etc.); with the QF_BV
@@ -65,9 +72,26 @@ z3::solver *Solver = nullptr;
 // different context than the conjecture, it resets the solver. So a global
 // context here is safe even when prove() is also called from LLVMParser with
 // its own Z3CtxGlobal.
-static z3::context *ProverCtx = nullptr;
+static thread_local z3::context *ProverCtx = nullptr;
+
+// Frees this thread's solver and context when the thread ends (the solver
+// first; one cached for another owner's context is left to that owner).
+struct ProverThreadCleanup {
+  ~ProverThreadCleanup() {
+    if (Solver && ProverCtx && &Solver->ctx() == ProverCtx) {
+      delete Solver;
+      Solver = nullptr;
+    }
+    if (!Solver) {
+      delete ProverCtx;
+      ProverCtx = nullptr;
+    }
+  }
+};
 
 static z3::context &getProverCtx() {
+  static thread_local ProverThreadCleanup Cleanup;
+  (void)Cleanup;
   if (!ProverCtx)
     ProverCtx = new z3::context;
   return *ProverCtx;
@@ -84,8 +108,8 @@ void abandonZ3Solver() { Solver = nullptr; }
 // ProverRlimitDivisor scales it down for a candidate that is likely to
 // end unknown (see verify()); LastProveVerdict: 0 proved, 1 refuted,
 // 2 unknown, for the last prove().
-unsigned ProverRlimitDivisor = 1;
-int LastProveVerdict = 0;
+thread_local unsigned ProverRlimitDivisor = 1;
+thread_local int LastProveVerdict = 0;
 static unsigned proverRlimit() {
   return (unsigned)timeout * 3000u * 1000u /
          (ProverRlimitDivisor ? ProverRlimitDivisor : 1);
@@ -221,8 +245,14 @@ bool prove(z3::expr conjecture) {
     // so -timeout keeps roughly its old meaning; the wall-clock limit stays
     // as a safety net only (12x). Global, so every solver created later
     // (Saturn's SymLLVM included) gets the same bounds.
-    Z3_global_param_set("rlimit", std::to_string(proverRlimit()).c_str());
-    Z3_global_param_set("timeout", std::to_string(timeout * 12000).c_str());
+    // Z3's global parameters are process-wide: set them once, not from
+    // every thread that creates its solver (each check sets its own limits
+    // on the solver below anyway).
+    static std::once_flag GlobalParams;
+    std::call_once(GlobalParams, [] {
+      Z3_global_param_set("rlimit", std::to_string(proverRlimit()).c_str());
+      Z3_global_param_set("timeout", std::to_string(timeout * 12000).c_str());
+    });
 
     // Use the QF_BV (quantifier-free bit-vector) logic instead of the old
     // `simplify & bit-blast & smt` pipeline. The bit-blast tactic converts

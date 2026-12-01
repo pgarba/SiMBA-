@@ -42,7 +42,7 @@ bool mlFastEnabled = mlFastEnabledRef();
 // current context (states only; linearEnd is a derived cache that fresh
 // copies legitimately leave at 0). Aborts at the corruption origin.
 void mlAssertConsistent(const Node &n, const char *where) {
-  static bool inAssert = false;
+  thread_local bool inAssert = false;
   if (inAssert)
     return;
   inAssert = true;
