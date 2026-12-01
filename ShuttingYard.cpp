@@ -1100,8 +1100,15 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
   // replace ** with # (pow operator is supported by GAMBA)
   replace_all(expr, "**", "#");
 
+  // Expressions the prover cannot read (e.g. the bit-index variables
+  // "x[31]" of the shift handling) used to abort the whole process (an
+  // unknown token is a report_fatal_error, other errors exit()). Throwing a
+  // z3::exception instead makes every caller abstain ("not proven").
   veque::veque<Token> tokens;
-  exprToTokens(expr, tokens, true, &Variables);
+  bool TokOk = true;
+  exprToTokens(expr, tokens, true, &Variables, &TokOk);
+  if (!TokOk)
+    throw z3::exception("[getZ3ExprFromString] unsupported token");
 
   veque::veque<Token> queue;
   shuntingYard(tokens, queue);
@@ -1145,8 +1152,7 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
 
           switch (token.str[0]) {
             default: {
-              printf("3 Operator error [%s]\n", token.str.c_str());
-              exit(0);
+              throw z3::exception("[getZ3ExprFromString] unary operator");
             } break;
             case 'm':  // Special operator name for unary '-'
             {
@@ -1159,8 +1165,7 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
             } break;
             case '!':
               // stackAP.push_back(rhsAP);
-              printf("[getZ3ExprFromString] '!' operator not implemented\n");
-              exit(-1);
+              throw z3::exception("[getZ3ExprFromString] '!' operator");
               break;
           }
         } else {
@@ -1186,8 +1191,7 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
 
           switch (token.str[0]) {
             default: {
-              printf("4 Operator error [%s]\n", token.str.c_str());
-              exit(0);
+              throw z3::exception("[getZ3ExprFromString] binary operator");
             } break;
             case '^': {
               auto XorExpr = lhsAP ^ rhsAP;
@@ -1276,8 +1280,7 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
       } break;
 
       default:
-        printf("Token error\n");
-        exit(0);
+        throw z3::exception("[getZ3ExprFromString] token");
     }
   }
 
