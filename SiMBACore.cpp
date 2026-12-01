@@ -11,6 +11,7 @@
 #include <z3++.h>
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <vector>
 #include "MBAChecker.h"
 
@@ -35,7 +36,6 @@
 #define SIMBA_OPEN_NULL() open("/dev/null", O_WRONLY)
 #endif
 
-extern llvm::cl::opt<std::string> SimplifierChoice; // SimplifierRouter.cpp
 
 using LSiMBA::MBA::Node;
 using LSiMBA::MBA::NodeType;
@@ -174,47 +174,83 @@ Expr ExprBuilder::import(const Expr &e) {
 namespace {
 /// Sends stdout to the null device while the core runs (its simplifiers
 /// report progress and diagnostics with printf).
-struct Silence {
-  explicit Silence(bool on) {
-    if (!on)
+///
+/// File descriptor 1 belongs to the whole process, and simplify() may run on
+/// several threads at once (an MLIR pass manager simplifies functions in
+/// parallel). Each call saving and restoring fd 1 on its own would race: a
+/// second call would save the already redirected descriptor and, restoring
+/// last, leave stdout on the null device for good. So the silence is shared:
+/// the first active call saves fd 1 and redirects it, the last one restores
+/// it, under one mutex.
+class Silence {
+public:
+  explicit Silence(bool on) : active(on) {
+    if (!active)
       return;
+    std::lock_guard<std::mutex> g(mu());
+    if (depth()++ > 0)
+      return; // already silenced by another active call
     std::fflush(stdout);
     llvm::outs().flush();
-    saved = SIMBA_DUP(1);
+    saved() = SIMBA_DUP(1);
     int nul = SIMBA_OPEN_NULL();
-    if (saved < 0 || nul < 0) {
+    if (saved() < 0 || nul < 0) {
       if (nul >= 0)
         SIMBA_CLOSE(nul);
+      if (saved() >= 0)
+        SIMBA_CLOSE(saved());
+      saved() = -1;
       return;
     }
     SIMBA_DUP2(nul, 1);
     SIMBA_CLOSE(nul);
   }
   ~Silence() {
-    if (saved < 0)
+    if (!active)
+      return;
+    std::lock_guard<std::mutex> g(mu());
+    if (--depth() > 0 || saved() < 0)
       return;
     std::fflush(stdout);
     llvm::outs().flush();
-    SIMBA_DUP2(saved, 1);
-    SIMBA_CLOSE(saved);
+    SIMBA_DUP2(saved(), 1);
+    SIMBA_CLOSE(saved());
+    saved() = -1;
   }
-  int saved = -1;
+  Silence(const Silence &) = delete;
+  Silence &operator=(const Silence &) = delete;
+
+private:
+  static std::mutex &mu() {
+    static std::mutex m;
+    return m;
+  }
+  static unsigned &depth() {
+    static unsigned d = 0;
+    return d;
+  }
+  static int &saved() {
+    static int fd = -1;
+    return fd;
+  }
+  bool active;
 };
 
-/// Selects SiMBA's --simplifier for one call and restores it.
+/// Selects SiMBA's simplifier route for one call, on this thread only (the
+/// --simplifier option is process-wide; setting it per call raced when
+/// simplify() ran on several threads).
 struct RouteScope {
-  explicit RouteScope(Route r) : saved(SimplifierChoice.getValue()) {
-    const char *name = "auto";
+  explicit RouteScope(Route r) : scope(name(r)) {}
+  static const char *name(Route r) {
     switch (r) {
-    case Route::Auto: name = "auto"; break;
-    case Route::Linear: name = "native"; break;
-    case Route::General: name = "general"; break;
-    case Route::Multibit: name = "msimba"; break;
+    case Route::Auto: return "auto";
+    case Route::Linear: return "native";
+    case Route::General: return "general";
+    case Route::Multibit: return "msimba";
     }
-    SimplifierChoice.setValue(name);
+    return "auto";
   }
-  ~RouteScope() { SimplifierChoice.setValue(saved); }
-  std::string saved;
+  LSiMBA::ScopedSimplifierChoice scope;
 };
 } // namespace
 

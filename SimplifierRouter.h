@@ -76,6 +76,23 @@ bool TryAutoFallback(const std::string &MBA, std::string &SimpMBA,
                      int bitCount, bool useZ3, bool fastCheck,
                      const std::string &skip = "");
 
+// Selects the simplifier ("native", "general", "external", "msimba" or
+// "auto") for the calls made on the current thread while the object lives,
+// in place of the --simplifier option. Library callers use this instead of
+// setting the option, which is process-wide and would race when several
+// threads simplify at once. Scopes nest (the previous selection returns).
+class ScopedSimplifierChoice {
+public:
+  explicit ScopedSimplifierChoice(std::string choice);
+  ~ScopedSimplifierChoice();
+  ScopedSimplifierChoice(const ScopedSimplifierChoice &) = delete;
+  ScopedSimplifierChoice &operator=(const ScopedSimplifierChoice &) = delete;
+
+private:
+  std::string choice;
+  const std::string *previous;
+};
+
 // True when the auto-fallback is active: --simplifier=auto AND --auto-fallback.
 bool autoFallbackActive();
 

@@ -62,6 +62,14 @@ namespace {
 
 // --------------------------------------------------------------- utilities
 
+// The selection of a ScopedSimplifierChoice on this thread, if any.
+thread_local const std::string *ThreadChoice = nullptr;
+
+// The selection in effect for this thread: the scoped one, else --simplifier.
+const std::string &currentChoice() {
+  return ThreadChoice ? *ThreadChoice : SimplifierChoice.getValue();
+}
+
 std::string normalizeChoice(const std::string &in) {
   std::string out;
   for (char c : in)
@@ -71,7 +79,7 @@ std::string normalizeChoice(const std::string &in) {
 
 // True when the effective selection is `auto` (the fallback only applies in
 // auto mode; an explicit --simplifier=X is a single route, no fallback).
-bool isAutoMode() { return normalizeChoice(SimplifierChoice.getValue()) == "auto"; }
+bool isAutoMode() { return normalizeChoice(currentChoice()) == "auto"; }
 
 // Quote a single argument for CreateProcess (Windows does not use a shell).
 std::string shellQuote(const std::string &s) {
@@ -383,7 +391,7 @@ std::string walkTopLevelTerms(const std::string &expr, int bitCount, bool useZ3,
 // Returns the effective (non-native) choice for the given expression, or ""
 // if the caller should keep its original native path.
 std::string effectiveChoice(const std::string &expr, int bitCount) {
-  std::string choice = normalizeChoice(SimplifierChoice.getValue());
+  std::string choice = normalizeChoice(currentChoice());
 
   if (choice == "auto") {
     if (LSiMBA::MBA::checkLinear(expr, bitCount))
@@ -397,7 +405,7 @@ std::string effectiveChoice(const std::string &expr, int bitCount) {
     return "";
   if (choice != "general" && choice != "external" && choice != "msimba") {
     printf("[!] Unknown --simplifier value '%s' - falling back to native\n",
-           SimplifierChoice.getValue().c_str());
+           currentChoice().c_str());
     return "";
   }
   return choice;
@@ -477,6 +485,13 @@ bool verifyNonNativeResult(const std::string &orig, const std::string &res,
     return false;
   return true;
 }
+
+ScopedSimplifierChoice::ScopedSimplifierChoice(std::string c)
+    : choice(std::move(c)), previous(ThreadChoice) {
+  ThreadChoice = &choice;
+}
+
+ScopedSimplifierChoice::~ScopedSimplifierChoice() { ThreadChoice = previous; }
 
 bool autoFallbackActive() {
   return isAutoMode() && AutoFallback.getValue();
