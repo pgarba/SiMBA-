@@ -98,6 +98,13 @@ int main() {
   check("linear", b.add(b.bitXor(x, y), b.mul(b.constant(2), b.bitAnd(x, y))),
         2, simba::Guarantee::Construction);
 
+  // A shifted input is an opaque term: (x >> 3) + y - ((x >> 3) & y) ==
+  // (x >> 3) | y.
+  check("opaque-shift",
+        b.sub(b.add(b.lshr(x, b.constant(3)), y),
+              b.bitAnd(b.lshr(x, b.constant(3)), y)),
+        2, simba::Guarantee::Construction);
+
   // Linear with a constant and three variables:
   // (x | y) - (x & y) + 3 * (z & ~z) + 7 == (x ^ y) + 7.
   check("linear3",

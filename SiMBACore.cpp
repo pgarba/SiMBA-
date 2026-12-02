@@ -1,6 +1,7 @@
 // simba/Core.h implementation: expression trees over LSiMBA::MBA::Node and
 // simplify() on top of the router and the native linear simplifier.
 #include "simba/Core.h"
+#include <functional>
 
 #include "MBA/Node.h"
 #include "MBA/Parser.h"
@@ -254,7 +255,7 @@ struct RouteScope {
 };
 } // namespace
 
-Result simplify(const Expr &e, const Options &options) {
+static Result simplifyRoute(const Expr &e, const Options &options) {
   Result r;
   if (!e) {
     r.status = Status::Unsupported;
@@ -314,6 +315,85 @@ Result simplify(const Expr &e, const Options &options) {
   }
   r.status = Status::Simplified;
   r.expr = Expr::fromRaw(tree);
+  return r;
+}
+
+namespace {
+/// The largest variable index in `e` plus one.
+unsigned variableBound(const Expr &e) {
+  if (e.kind() == Kind::Variable)
+    return e.variable() + 1;
+  unsigned m = 0;
+  for (unsigned i = 0; i < e.numOperands(); ++i)
+    m = std::max(m, variableBound(e.operand(i)));
+  return m;
+}
+
+/// `e` rebuilt bottom-up with `leaf` deciding each node first (a non-null
+/// result replaces the node).
+Expr rebuild(ExprBuilder &b, const Expr &e,
+             const std::function<Expr(const Expr &)> &leaf) {
+  if (Expr r = leaf(e))
+    return r;
+  auto op = [&](unsigned i) { return rebuild(b, e.operand(i), leaf); };
+  auto fold = [&](Expr (ExprBuilder::*f)(Expr, Expr)) {
+    Expr acc = op(0);
+    for (unsigned i = 1; i < e.numOperands(); ++i)
+      acc = (b.*f)(acc, op(i));
+    return acc;
+  };
+  switch (e.kind()) {
+  case Kind::Constant: return b.constant(e.constant());
+  case Kind::Variable: return b.variable(e.variable());
+  case Kind::Add: return fold(&ExprBuilder::add);
+  case Kind::Mul: return fold(&ExprBuilder::mul);
+  case Kind::And: return fold(&ExprBuilder::bitAnd);
+  case Kind::Or: return fold(&ExprBuilder::bitOr);
+  case Kind::Xor: return fold(&ExprBuilder::bitXor);
+  case Kind::Not: return b.bitNot(op(0));
+  case Kind::Pow: return b.pow(op(0), e.operand(1).constant().getZExtValue());
+  case Kind::LShr: return b.lshr(op(0), op(1));
+  case Kind::UDiv: return b.udiv(op(0), op(1));
+  case Kind::URem: return b.urem(op(0), op(1));
+  }
+  return Expr();
+}
+} // namespace
+
+// Subterms that are no MBA operation (shifts right, division, remainder)
+// become fresh variables for the simplifiers and are put back into the
+// result: `(x >> 3) + y - ((x >> 3) & y)` simplifies to `(x >> 3) | y`.
+// (Passed on as they are, the general route rewrote them into bit-index
+// notation its own parser rejects.)
+Result simplify(const Expr &e, const Options &options) {
+  if (!e || e.bitWidth() == 0 || e.bitWidth() > 64)
+    return simplifyRoute(e, options);
+  ExprBuilder b(e.bitWidth());
+  unsigned first = variableBound(e), next = first;
+  std::map<std::string, unsigned> index;
+  std::vector<Expr> opaque;
+  Expr abstracted = rebuild(b, e, [&](const Expr &x) -> Expr {
+    if (x.kind() != Kind::LShr && x.kind() != Kind::UDiv &&
+        x.kind() != Kind::URem)
+      return Expr();
+    auto [it, fresh] = index.try_emplace(x.str(), next);
+    if (fresh) {
+      opaque.push_back(x);
+      ++next;
+    }
+    return b.variable(it->second);
+  });
+  if (opaque.empty() || !abstracted)
+    return simplifyRoute(e, options);
+  Result r = simplifyRoute(abstracted, options);
+  if (r.status != Status::Simplified || !r.expr)
+    return r;
+  r.expr = rebuild(b, r.expr, [&](const Expr &x) -> Expr {
+    if (x.kind() == Kind::Variable && x.variable() >= first &&
+        x.variable() - first < opaque.size())
+      return opaque[x.variable() - first];
+    return Expr();
+  });
   return r;
 }
 
