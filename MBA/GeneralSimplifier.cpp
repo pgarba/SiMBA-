@@ -236,8 +236,13 @@ std::vector<uint64_t> GeneralSimplifier::getProductLinearCombination(
   linCombs.push_back(getLinearCombination(node->children[node->children.size() - 2]));
   linCombs.push_back(getLinearCombination(node->children[node->children.size() - 1]));
 
-  std::vector<uint64_t> res((1 << (2 * vnumber - 1)) + (1 << (vnumber - 1)), 0);
+  // Empty (the caller gives up) unless both have one entry per truth
+  // table row.
   int baselen = 1 << vnumber;
+  if (vnumber < 1 || vnumber > 12 || linCombs[0].size() < size_t(baselen) ||
+      linCombs[1].size() < size_t(baselen))
+    return {};
+  std::vector<uint64_t> res((1 << (2 * vnumber - 1)) + (1 << (vnumber - 1)), 0);
 
   if (node->children.size() == 3 && node->children[0]->type == NodeType::CONSTANT) {
     int64_t c = static_cast<int64_t>(MBAOps::toLow64(node->children[0]->constant, bitCount));
@@ -276,8 +281,10 @@ std::vector<uint64_t> GeneralSimplifier::getPowerLinearCombination(
 
   std::vector<int64_t> linComb = getLinearCombination(base);
 
-  std::vector<uint64_t> res((1 << (2 * vnumber - 1)) + (1 << (vnumber - 1)), 0);
   int baselen = 1 << vnumber;
+  if (vnumber < 1 || vnumber > 12 || linComb.size() < size_t(baselen))
+    return {};
+  std::vector<uint64_t> res((1 << (2 * vnumber - 1)) + (1 << (vnumber - 1)), 0);
 
   int idx = 0;
   for (int b = 0; b < baselen; ++b) {
@@ -306,19 +313,19 @@ bool GeneralSimplifier::trySimplifySumNonlinearPart(const std::shared_ptr<Node> 
     return false;
 
   collectAndEnumerateVariables(node);
+  if (vnumber < 1 || vnumber > 12)
+    return false;
 
   std::vector<uint64_t> res((1 << (2 * vnumber - 1)) + (1 << (vnumber - 1)), 0);
   for (int i : indices) {
     auto child = node->children[i];
-    if (child->type == NodeType::PRODUCT && !child->hasNonlinearChild()) {
-      auto p = getProductLinearCombination(child);
-      for (size_t k = 0; k < res.size(); ++k)
-        res[k] += p[k];
-    } else {
-      auto p = getPowerLinearCombination(child);
-      for (size_t k = 0; k < res.size(); ++k)
-        res[k] += p[k];
-    }
+    auto p = child->type == NodeType::PRODUCT && !child->hasNonlinearChild()
+                 ? getProductLinearCombination(child)
+                 : getPowerLinearCombination(child);
+    if (p.size() != res.size())
+      return false;
+    for (size_t k = 0; k < res.size(); ++k)
+      res[k] += p[k];
   }
   for (size_t i = 0; i < res.size(); ++i)
     res[i] = MBAOps::reduce(res[i], bitCount);
