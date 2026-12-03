@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace LSiMBA::MBA {
@@ -151,8 +152,21 @@ struct Result {
 /// Simplifies `e`. The result uses the same variable numbers.
 Result simplify(const Expr &e, const Options &options = {});
 
+/// Decides `a == b` for all inputs exactly and without a solver when both
+/// are linear MBAs: sums of constant multiples of bitwise terms (~ & | ^ over
+/// variables and constants, constants allowed inside the bitwise parts).
+/// Shifts, division, remainder and powers count as opaque variables (the
+/// same subterm on both sides is the same variable); with any of those a
+/// difference is reported as undecided, since an opaque term is not
+/// independent of its operands. nullopt: not linear, more than `maxVars`
+/// variables and opaque terms, wider than 64 bits, or undecided. Costs
+/// width * 2^variables term evaluations.
+std::optional<bool> decideLinearEquivalence(const Expr &a, const Expr &b,
+                                            unsigned maxVars = 12);
+
 /// Proves `a == b` for all inputs at their (common) width with Z3 (the trees
-/// are encoded directly as bit-vector terms). False if not proven: different,
+/// are encoded directly as bit-vector terms; exact algebra and
+/// decideLinearEquivalence are tried first). False if not proven: different,
 /// unknown within `timeoutMs` (0: no limit), or the widths differ.
 bool proveEquivalent(const Expr &a, const Expr &b, unsigned timeoutMs = 10000);
 

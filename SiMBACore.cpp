@@ -12,6 +12,8 @@
 #include <z3++.h>
 #include <algorithm>
 #include <map>
+#include <optional>
+#include <string>
 #include <mutex>
 #include <vector>
 #include "MBAChecker.h"
@@ -637,6 +639,196 @@ struct Algebra {
 };
 } // namespace
 
+namespace {
+// Exact equivalence of linear MBAs whose bitwise parts may contain
+// constants (see decideLinearEquivalence in Core.h). Bit i of a bitwise
+// term depends only on bit i of its variables and constants, so at width w
+//   e(x) = sum_i 2^i * g_i(x_i)  (mod 2^w),
+// x_i the variables' bits at position i, g_i the linear combination of the
+// terms' bits there. With d_i = g_i(a) - g_i(b) and the x_i independent:
+//   a == b  <=>  d_i(v) - d_i(0) == 0 (mod 2^(w-i)) for all i and v,
+//                and sum_i 2^i * d_i(0) == 0 (mod 2^w).
+// Shifts, division, remainder and powers are opaque variables (the same
+// subterm on both sides is the same variable): sound for "equal", not
+// complete, so with them a difference is "undecided".
+struct LinearAtoms {
+  std::map<const void *, unsigned> index;
+  std::map<std::string, unsigned> byText;
+  unsigned next = 0;
+};
+
+bool isAtomKind(Kind k) {
+  return k == Kind::LShr || k == Kind::UDiv || k == Kind::URem || k == Kind::Pow;
+}
+
+void collectAtoms(const Expr &e, LinearAtoms &atoms) {
+  if (isAtomKind(e.kind())) {
+    const void *key = e.raw().get();
+    if (atoms.index.count(key))
+      return;
+    auto it = atoms.byText.try_emplace(e.str(), atoms.next).first;
+    if (it->second == atoms.next)
+      ++atoms.next;
+    atoms.index[key] = it->second;
+    return;
+  }
+  for (unsigned i = 0; i < e.numOperands(); ++i)
+    collectAtoms(e.operand(i), atoms);
+}
+
+bool isBitwiseTerm(const Expr &e) {
+  switch (e.kind()) {
+  case Kind::Constant:
+  case Kind::Variable:
+    return true;
+  case Kind::Not:
+  case Kind::And:
+  case Kind::Or:
+  case Kind::Xor:
+    for (unsigned i = 0; i < e.numOperands(); ++i)
+      if (!isBitwiseTerm(e.operand(i)))
+        return false;
+    return true;
+  default:
+    return isAtomKind(e.kind());
+  }
+}
+
+bool isLinearTerm(const Expr &e) {
+  if (isBitwiseTerm(e))
+    return true;
+  if (e.kind() == Kind::Add) {
+    for (unsigned i = 0; i < e.numOperands(); ++i)
+      if (!isLinearTerm(e.operand(i)))
+        return false;
+    return true;
+  }
+  if (e.kind() == Kind::Mul) {
+    unsigned nonConst = 0;
+    for (unsigned i = 0; i < e.numOperands(); ++i) {
+      const Expr o = e.operand(i);
+      if (o.kind() == Kind::Constant)
+        continue;
+      if (++nonConst > 1 || !isLinearTerm(o))
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+void maxVariable(const Expr &e, int &maxVar) {
+  if (isAtomKind(e.kind()))
+    return;
+  if (e.kind() == Kind::Variable) {
+    maxVar = std::max(maxVar, int(e.variable()));
+    return;
+  }
+  for (unsigned i = 0; i < e.numOperands(); ++i)
+    maxVariable(e.operand(i), maxVar);
+}
+
+/// Bit `pos` of a bitwise term; bit k of `v` is variable (or atom) k.
+unsigned bitAt(const Expr &e, unsigned pos, uint64_t v, const LinearAtoms &atoms) {
+  if (isAtomKind(e.kind()))
+    return (v >> atoms.index.at(e.raw().get())) & 1;
+  switch (e.kind()) {
+  case Kind::Constant:
+    return pos < e.constant().getBitWidth() && e.constant()[pos];
+  case Kind::Variable:
+    return (v >> e.variable()) & 1;
+  case Kind::Not:
+    return 1 - bitAt(e.operand(0), pos, v, atoms);
+  case Kind::And: {
+    unsigned r = 1;
+    for (unsigned i = 0; i < e.numOperands() && r; ++i)
+      r &= bitAt(e.operand(i), pos, v, atoms);
+    return r;
+  }
+  case Kind::Or: {
+    unsigned r = 0;
+    for (unsigned i = 0; i < e.numOperands() && !r; ++i)
+      r |= bitAt(e.operand(i), pos, v, atoms);
+    return r;
+  }
+  case Kind::Xor: {
+    unsigned r = 0;
+    for (unsigned i = 0; i < e.numOperands(); ++i)
+      r ^= bitAt(e.operand(i), pos, v, atoms);
+    return r;
+  }
+  default:
+    return 0; // not reached: isLinearTerm is checked first
+  }
+}
+
+/// g_pos(v) of a linear term, mod 2^64 (the caller reduces mod 2^w).
+uint64_t columnValue(const Expr &e, unsigned pos, uint64_t v, const LinearAtoms &atoms) {
+  if (isBitwiseTerm(e))
+    return bitAt(e, pos, v, atoms);
+  if (e.kind() == Kind::Add) {
+    uint64_t sum = 0;
+    for (unsigned i = 0; i < e.numOperands(); ++i)
+      sum += columnValue(e.operand(i), pos, v, atoms);
+    return sum;
+  }
+  // Mul: the constants times the one linear operand; constants only are a
+  // constant (its bit at this position).
+  uint64_t factor = 1, inner = 0;
+  bool hasInner = false;
+  for (unsigned i = 0; i < e.numOperands(); ++i) {
+    const Expr o = e.operand(i);
+    if (o.kind() == Kind::Constant) {
+      factor *= o.constant().zextOrTrunc(64).getZExtValue();
+    } else {
+      inner = columnValue(o, pos, v, atoms);
+      hasInner = true;
+    }
+  }
+  return hasInner ? factor * inner : (pos < 64 ? (factor >> pos) & 1 : 0);
+}
+} // namespace
+
+std::optional<bool> decideLinearEquivalence(const Expr &a, const Expr &b,
+                                            unsigned maxVars) {
+  if (!a || !b || a.bitWidth() != b.bitWidth() || a.bitWidth() > 64)
+    return std::nullopt;
+  if (!isLinearTerm(a) || !isLinearTerm(b))
+    return std::nullopt;
+  int maxVar = -1;
+  maxVariable(a, maxVar);
+  maxVariable(b, maxVar);
+  LinearAtoms atoms;
+  atoms.next = unsigned(maxVar + 1);
+  collectAtoms(a, atoms);
+  collectAtoms(b, atoms);
+  const bool opaque = !atoms.byText.empty();
+  const unsigned t = atoms.next, w = a.bitWidth();
+  if (t > maxVars || t >= 64)
+    return std::nullopt;
+  auto modPow2 = [](uint64_t x, unsigned bits) {
+    return bits >= 64 ? x : x & ((uint64_t(1) << bits) - 1);
+  };
+  auto different = [&]() -> std::optional<bool> {
+    if (opaque)
+      return std::nullopt;
+    return false;
+  };
+  uint64_t total = 0;
+  for (unsigned i = 0; i < w; ++i) {
+    const uint64_t d0 = columnValue(a, i, 0, atoms) - columnValue(b, i, 0, atoms);
+    total += d0 << i;
+    for (uint64_t v = 1; v < (uint64_t(1) << t); ++v) {
+      const uint64_t d = columnValue(a, i, v, atoms) - columnValue(b, i, v, atoms);
+      if (modPow2(d - d0, w - i) != 0)
+        return different();
+    }
+  }
+  if (modPow2(total, w) != 0)
+    return different();
+  return true;
+}
+
 bool proveEquivalent(const Expr &a, const Expr &b, unsigned timeoutMs) {
   if (!a || !b || a.bitWidth() != b.bitWidth() || a.bitWidth() > 64)
     return false;
@@ -649,6 +841,11 @@ bool proveEquivalent(const Expr &a, const Expr &b, unsigned timeoutMs) {
     if (!alg.failed && pa == pb)
       return true;
   }
+  // Linear MBAs with constants inside the bitwise parts: decided exactly
+  // without a solver (Z3 can take minutes on these: bit-blasting does not
+  // see that each bit position is independent).
+  if (std::optional<bool> linear = decideLinearEquivalence(a, b))
+    return *linear;
   try {
     z3::context ctx;
     std::map<unsigned, z3::expr> vars;

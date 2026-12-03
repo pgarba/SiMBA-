@@ -4,6 +4,7 @@
 #include "simba/Core.h"
 
 #include <cstdio>
+#include <optional>
 #include <functional>
 #include <random>
 #include <vector>
@@ -149,6 +150,42 @@ int main() {
                                        b.mul(x, y), 1000);
     std::printf("%s prove rejects x+y == x-y\n", neq ? "PASS" : "FAIL");
     failures += !neq;
+  }
+
+  // Linear MBAs with constants inside the bitwise parts: decided without a
+  // solver (Z3 alone ran into its timeout on the first pair).
+  for (unsigned w : {32u, 64u}) {
+    simba::ExprBuilder lb(w);
+    Expr x0 = lb.variable(0), x1 = lb.variable(1), x2 = lb.variable(2),
+         x3 = lb.variable(3);
+    Expr K = lb.constant(305421169), two = lb.constant(2), four = lb.constant(4);
+    Expr t = lb.bitXor(lb.bitXor(lb.bitXor(lb.bitXor(x0, x1), lb.bitNot(x1)), x2), x3);
+    Expr lhs = lb.sub(lb.mul(two, lb.bitOr(lb.bitNot(t), K)),
+                      lb.bitXor(t, lb.constant(llvm::APInt(w, -305421170, true))));
+    Expr rhs = K;
+    rhs = lb.sub(rhs, lb.mul(two, lb.bitAnd(x0, x2)));
+    rhs = lb.sub(rhs, lb.mul(two, lb.bitAnd(x0, x3)));
+    rhs = lb.sub(rhs, lb.mul(two, lb.bitAnd(x2, x3)));
+    rhs = lb.add(rhs, lb.mul(four, lb.bitAnd(lb.bitAnd(x0, x2), x3)));
+    rhs = lb.add(lb.add(lb.add(rhs, x0), x2), x3);
+    // One bit of the constant changed.
+    Expr off = lb.add(lb.bitXor(lb.bitXor(x0, x2), x3), lb.constant(305421168));
+    // 2^(w-1) * (x & 3) == 2^(w-1) * (x & 1); 2^(w-2) * ... is not.
+    llvm::APInt top = llvm::APInt::getOneBitSet(w, w - 1), half = llvm::APInt::getOneBitSet(w, w - 2);
+    Expr m3 = lb.bitAnd(x0, lb.constant(3)), m1 = lb.bitAnd(x0, lb.constant(1));
+    // The same shift on both sides is one opaque term; different shifts of
+    // one value are not independent: undecided, never "different".
+    Expr s3 = lb.lshr(x0, lb.constant(3)), s4 = lb.lshr(x0, lb.constant(4));
+    bool ok = simba::proveEquivalent(lhs, rhs, 1000) &&
+              simba::decideLinearEquivalence(lhs, rhs) == std::optional<bool>(true) &&
+              simba::decideLinearEquivalence(lhs, off) == std::optional<bool>(false) &&
+              simba::decideLinearEquivalence(lb.mul(m3, lb.constant(top)), lb.mul(m1, lb.constant(top))) == std::optional<bool>(true) &&
+              simba::decideLinearEquivalence(lb.mul(m3, lb.constant(half)), lb.mul(m1, lb.constant(half))) == std::optional<bool>(false) &&
+              simba::decideLinearEquivalence(lb.add(s3, x1), lb.add(x1, s3)) == std::optional<bool>(true) &&
+              !simba::decideLinearEquivalence(s3, s4).has_value() &&
+              !simba::decideLinearEquivalence(lb.mul(x0, x1), lb.mul(x1, x0)).has_value();
+    std::printf("%s linear MBAs with constants, %u bits\n", ok ? "PASS" : "FAIL", w);
+    failures += !ok;
   }
 
   // Wider than the core handles.
