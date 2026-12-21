@@ -5,6 +5,10 @@
 
 namespace LSiMBA {
 
+namespace MBA {
+class Node;
+}
+
 enum ExpressionType { bitwise = 0, arithmetic = 1, mixed = 2 };
 
 class MBAChecker {
@@ -12,6 +16,9 @@ public:
   MBAChecker();
 
   bool check_expression(const std::string &expression);
+
+  /// check_expression(n.toString()), from the tree.
+  bool check_tree(const MBA::Node &n);
 
   bool check_inclusive_disjunction(ExpressionType &ExprType);
 

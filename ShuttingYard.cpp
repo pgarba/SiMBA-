@@ -1,11 +1,13 @@
 #include <math.h>
 #include <stdio.h>
 #include <atomic>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include <llvm/ADT/APInt.h>
@@ -21,6 +23,10 @@
 #include <z3++.h>
 
 #include "veque.h"
+
+#include "MBA/Node.h"
+#include "MBA/TreeText.h"
+#include <llvm/ADT/SmallString.h>
 
 using namespace llvm;
 
@@ -121,6 +127,120 @@ int countOperators(std::string &expr) {
   return OpCount;
 }
 
+// The token of the operator character c (unary '-', '~' and '!' take their
+// precedence from the token before); false for a character that is not one.
+static bool pushOperatorToken(char c, veque::veque<Token> &tokens) {
+  Token::Type t = Token::Type::Unknown;
+  int precedence = -1;
+  bool rightAssociative = false;
+  bool unary = false;
+  switch (c) {
+    default:
+      return false;
+    case '(':
+      t = Token::Type::LeftParen;
+      break;
+    case ')':
+      t = Token::Type::RightParen;
+      break;
+    case '*':
+      t = Token::Type::Operator;
+      precedence = 7;
+      break;
+    case '>':
+      t = Token::Type::Operator;
+      precedence = 5;
+      break;
+    case '<':
+      t = Token::Type::Operator;
+      precedence = 5;
+      break;
+    case '#':
+      t = Token::Type::Operator;
+      precedence = 8;
+      break;
+    case '/':
+      t = Token::Type::Operator;
+      precedence = 7;
+      break;
+    case '%':
+      t = Token::Type::Operator;
+      precedence = 7;
+      break;
+    case '&':
+      t = Token::Type::Operator;
+      precedence = 4;
+      break;
+    case '|':
+      t = Token::Type::Operator;
+      precedence = 2;
+      break;
+    case '^':
+      t = Token::Type::Operator;
+      precedence = 3;
+      break;
+    case '+':
+      t = Token::Type::Operator;
+      precedence = 6;
+      break;
+    case '~':
+      unary = true;
+      t = Token::Type::Operator;
+      // Increase precendence if last token was unary and ~,! or -
+      if (!tokens.empty() && tokens.back().unary) {
+        // Calc this one first
+        precedence = tokens.back().precedence + 1;
+      } else {
+        // Keep default
+        precedence = 9;
+      }
+      break;
+    case '!':
+      unary = true;
+      t = Token::Type::Operator;
+      // Increase precendence if last token was unary and ~,! or -
+      if (!tokens.empty() && tokens.back().unary) {
+        // Calc this one first
+        precedence = tokens.back().precedence + 1;
+      } else {
+        // Keep default
+        precedence = 9;
+      }
+      break;
+    case '-':
+      // If current token is '-'
+      // and if it is the first token, or preceded by another operator, or
+      // left-paren,
+      if (tokens.empty() || tokens.back().type == Token::Type::Operator ||
+          tokens.back().type == Token::Type::LeftParen) {
+        // it's unary '-'
+        // note#1 : 'm' is a special operator name for unary '-'
+        // note#2 : It has highest precedence than any of the infix
+        // operators
+        unary = true;
+        c = 'm';
+        t = Token::Type::Operator;
+
+        // Increase precendence if last token was unary and ~,! or -
+        if (!tokens.empty() && tokens.back().unary) {
+          // Calc this one first
+          precedence = tokens.back().precedence + 1;
+        } else {
+          // Keep default
+          precedence = 9;
+        }
+      } else {
+        // otherwise, it's binary '-'
+        t = Token::Type::Operator;
+        precedence = 6;
+      }
+      break;
+  }
+  const auto s = std::string(1, c);
+  tokens.push_back(Token{t, s, precedence, rightAssociative, unary});
+  return true;
+}
+
 // Tokenize an expression string. A string that cannot be tokenized (unknown
 // character, malformed cast) is fatal by default; pass Ok to get *Ok = false
 // back instead - callers that are only *checking* a candidate (eval() from
@@ -212,126 +332,24 @@ void exprToTokens(const std::string &expr, veque::veque<Token> &tokens,
         continue;
       }
 
-      switch (c) {
-        default:
-          // Print the whole expression and the variable names it was meant to
-          // be read with: an unknown letter almost always means the two
-          // disagree (expression uses more variables than VNames lists).
-          if (Ok) {
-            *Ok = false;
-            return;
-          }
-          llvm::outs() << "[exprToTokens]: Unkown Token '" << c
-                       << "' at offset " << (p - expr.c_str()) << " in '"
-                       << expr << "' (variables:";
-          if (VNames)
-            for (auto &N : *VNames) llvm::outs() << " " << N;
-          else
-            llvm::outs() << " <none>";
-          llvm::outs() << ")\n";
-          report_fatal_error("", false);
-          break;
-        case '(':
-          t = Token::Type::LeftParen;
-          break;
-        case ')':
-          t = Token::Type::RightParen;
-          break;
-        case '*':
-          t = Token::Type::Operator;
-          precedence = 7;
-          break;
-        case '>':
-          t = Token::Type::Operator;
-          precedence = 5;
-          break;
-        case '<':
-          t = Token::Type::Operator;
-          precedence = 5;
-          break;
-        case '#':
-          t = Token::Type::Operator;
-          precedence = 8;
-          break;
-        case '/':
-          t = Token::Type::Operator;
-          precedence = 7;
-          break;
-        case '%':
-          t = Token::Type::Operator;
-          precedence = 7;
-          break;
-        case '&':
-          t = Token::Type::Operator;
-          precedence = 4;
-          break;
-        case '|':
-          t = Token::Type::Operator;
-          precedence = 2;
-          break;
-        case '^':
-          t = Token::Type::Operator;
-          precedence = 3;
-          break;
-        case '+':
-          t = Token::Type::Operator;
-          precedence = 6;
-          break;
-        case '~':
-          unary = true;
-          t = Token::Type::Operator;
-          // Increase precendence if last token was unary and ~,! or -
-          if (!tokens.empty() && tokens.back().unary) {
-            // Calc this one first
-            precedence = tokens.back().precedence + 1;
-          } else {
-            // Keep default
-            precedence = 9;
-          }
-          break;
-        case '!':
-          unary = true;
-          t = Token::Type::Operator;
-          // Increase precendence if last token was unary and ~,! or -
-          if (!tokens.empty() && tokens.back().unary) {
-            // Calc this one first
-            precedence = tokens.back().precedence + 1;
-          } else {
-            // Keep default
-            precedence = 9;
-          }
-          break;
-        case '-':
-          // If current token is '-'
-          // and if it is the first token, or preceded by another operator, or
-          // left-paren,
-          if (tokens.empty() || tokens.back().type == Token::Type::Operator ||
-              tokens.back().type == Token::Type::LeftParen) {
-            // it's unary '-'
-            // note#1 : 'm' is a special operator name for unary '-'
-            // note#2 : It has highest precedence than any of the infix
-            // operators
-            unary = true;
-            c = 'm';
-            t = Token::Type::Operator;
-
-            // Increase precendence if last token was unary and ~,! or -
-            if (!tokens.empty() && tokens.back().unary) {
-              // Calc this one first
-              precedence = tokens.back().precedence + 1;
-            } else {
-              // Keep default
-              precedence = 9;
-            }
-          } else {
-            // otherwise, it's binary '-'
-            t = Token::Type::Operator;
-            precedence = 6;
-          }
-          break;
+      if (!pushOperatorToken(c, tokens)) {
+        // Print the whole expression and the variable names it was meant to
+        // be read with: an unknown letter almost always means the two
+        // disagree (expression uses more variables than VNames lists).
+        if (Ok) {
+          *Ok = false;
+          return;
+        }
+        llvm::outs() << "[exprToTokens]: Unkown Token '" << c
+                     << "' at offset " << (p - expr.c_str()) << " in '"
+                     << expr << "' (variables:";
+        if (VNames)
+          for (auto &N : *VNames) llvm::outs() << " " << N;
+        else
+          llvm::outs() << " <none>";
+        llvm::outs() << ")\n";
+        report_fatal_error("", false);
       }
-      const auto s = std::string(1, c);
-      tokens.push_back(Token{t, s, precedence, rightAssociative, unary});
     }
   }
 }
@@ -912,8 +930,11 @@ APInt APIntPow(APInt base, APInt exp) {
   return result;
 }
 
-APInt eval(std::string expr, llvm::SmallVectorImpl<APInt> &par, int BitWidth,
-           int *OperationCount, bool *Ok) {
+// The text evaluation: the values written into the expression, which is
+// then tokenized and evaluated. eval() below runs a compiled form of the
+// same tokens and falls back to this where that form might differ.
+APInt evalText(std::string expr, llvm::SmallVectorImpl<APInt> &par,
+               int BitWidth, int *OperationCount, bool *Ok) {
   // Replace variables with values in expression
   for (int i = 0; i < par.size(); i++) {
     std::string var = "X[" + std::to_string(i) + "]";
@@ -1093,6 +1114,192 @@ APInt eval(std::string expr, llvm::SmallVectorImpl<APInt> &par, int BitWidth,
   return stackAP.back();
 }
 
+namespace {
+// eval()'s expression compiled once: its tokens in postfix order, numbers
+// parsed, variables X[i] as slots for the values instead of written into
+// the text. Expressions are evaluated many times each (truth tables,
+// samples), and reading the text again for each was most of the time.
+struct Step {
+  enum Kind : uint8_t { Const, Var, Unary, Binary } kind = Const;
+  char op = 0;
+  int index = 0;      // Var: the variable; Unary casts: the source width
+  APInt value;        // Const
+};
+struct Program {
+  bool usable = false; // else the text evaluation, which reports the error
+  int operations = 0;
+  std::vector<Step> steps;
+};
+
+// Whether a variable is written next to a digit ("2X[0]"): written into the
+// text, its value would run into that number, which the compiled form does
+// not do.
+bool variableTouchesDigit(const std::string &expr) {
+  for (size_t at = expr.find("X["); at != std::string::npos;
+       at = expr.find("X[", at + 2)) {
+    if (at > 0 && isdigit((unsigned char)expr[at - 1])) return true;
+    size_t close = expr.find(']', at);
+    if (close != std::string::npos && close + 1 < expr.size() &&
+        isdigit((unsigned char)expr[close + 1]))
+      return true;
+  }
+  return false;
+}
+
+Program compileExpr(std::string expr, int BitWidth, unsigned NumVars) {
+  Program p;
+  if (variableTouchesDigit(expr)) return p;
+  replace_all(expr, "**", "#");
+  std::vector<std::string> names;
+  for (unsigned i = 0; i < NumVars; ++i)
+    names.push_back("X[" + std::to_string(i) + "]");
+  veque::veque<Token> tokens;
+  bool TokOk = true;
+  exprToTokens(expr, tokens, true, &names, &TokOk);
+  if (!TokOk) return p;
+  veque::veque<Token> queue;
+  shuntingYard(tokens, queue);
+  int depth = 0;
+  for (const Token &t : queue) {
+    Step st;
+    switch (t.type) {
+      case Token::Type::Number:
+        st.kind = Step::Const;
+        st.value = APInt(BitWidth, t.str, 10);
+        ++depth;
+        break;
+      case Token::Type::Variable:
+        st.kind = Step::Var;
+        st.index = t.ArgIndex;
+        ++depth;
+        break;
+      case Token::Type::Operator:
+        st.op = t.str[0];
+        if (t.unary) {
+          st.kind = Step::Unary;
+          if (st.op == 's' || st.op == 'z') {
+            auto colonPos = t.str.find(':');
+            int sw = 0;
+            if (colonPos != std::string::npos) {
+              try {
+                sw = std::stoi(t.str.substr(1, colonPos - 1));
+                (void)std::stoi(t.str.substr(colonPos + 1));
+              } catch (...) {
+                sw = 0;
+              }
+            }
+            st.index = sw;
+          } else if (!strchr("m~!", st.op)) {
+            return p;
+          }
+          if (depth < 1) return p;
+        } else {
+          st.kind = Step::Binary;
+          if (!strchr("^*></%&|+-R#US", st.op)) return p;
+          if (depth < 2) return p;
+          --depth;
+          ++p.operations;
+        }
+        break;
+      default:
+        return p;
+    }
+    p.steps.push_back(std::move(st));
+  }
+  if (depth != 1) return p;
+  p.usable = true;
+  return p;
+}
+
+const Program &programFor(const std::string &expr, int BitWidth,
+                          unsigned NumVars) {
+  // Per thread: the simplifiers run on several threads.
+  thread_local std::unordered_map<std::string, Program> programs;
+  std::string key = expr;
+  key += '\0';
+  key += std::to_string(BitWidth);
+  key += ':';
+  key += std::to_string(NumVars);
+  auto it = programs.find(key);
+  if (it != programs.end()) return it->second;
+  if (programs.size() >= 4096) programs.clear();
+  return programs.emplace(std::move(key), compileExpr(expr, BitWidth, NumVars))
+      .first->second;
+}
+} // namespace
+
+APInt eval(std::string expr, llvm::SmallVectorImpl<APInt> &par, int BitWidth,
+           int *OperationCount, bool *Ok) {
+  const Program &p = programFor(expr, BitWidth, par.size());
+  if (!p.usable) return evalText(std::move(expr), par, BitWidth, OperationCount, Ok);
+  if (Ok) *Ok = true;
+  SmallVector<APInt, 32> stack;
+  for (const Step &st : p.steps) {
+    switch (st.kind) {
+      case Step::Const:
+        stack.push_back(st.value);
+        break;
+      case Step::Var: {
+        // As evalText writes it: narrower values sign-extended, then read
+        // back at BitWidth.
+        const APInt &v = par[st.index];
+        uint64_t raw = v.getBitWidth() < unsigned(BitWidth)
+                           ? v.sext(BitWidth).getZExtValue()
+                           : v.getZExtValue();
+        stack.push_back(APInt(BitWidth, raw, false, /*implicitTrunc=*/true));
+        break;
+      }
+      case Step::Unary: {
+        APInt x = stack.pop_back_val();
+        switch (st.op) {
+          case 'm': stack.push_back(-x); break;
+          case '~': stack.push_back(~x); break;
+          case '!': stack.push_back(APInt(BitWidth, !x.getZExtValue())); break;
+          default: { // 's', 'z'
+            const int sw = st.index;
+            if (sw > 0 && sw < BitWidth) {
+              APInt t = x.trunc(sw);
+              stack.push_back(st.op == 's' ? t.sext(BitWidth) : t.zext(BitWidth));
+            } else {
+              stack.push_back(x);
+            }
+          }
+        }
+        break;
+      }
+      case Step::Binary: {
+        APInt r = stack.pop_back_val();
+        APInt l = stack.pop_back_val();
+        switch (st.op) {
+          case '^': stack.push_back(l ^ r); break;
+          case '*': stack.push_back(l * r); break;
+          case '>': stack.push_back(l.lshr(r)); break;
+          case '<': stack.push_back(l.shl(r)); break;
+          case '/': stack.push_back(r.isZero() ? APInt(BitWidth, 0) : l.udiv(r)); break;
+          case '%': stack.push_back(r.isZero() ? APInt(BitWidth, 0) : l.urem(r)); break;
+          case '&': stack.push_back(l & r); break;
+          case '|': stack.push_back(l | r); break;
+          case '+': stack.push_back(l + r); break;
+          case '-':
+          case 'R': stack.push_back(l - r); break;
+          case '#': stack.push_back(APIntPow(l, r)); break;
+          case 'U': stack.push_back(APInt(BitWidth, l.ule(r) ? 1 : 0)); break;
+          case 'S': stack.push_back(APInt(BitWidth, l.sle(r) ? 1 : 0)); break;
+        }
+        break;
+      }
+    }
+  }
+  if (OperationCount) *OperationCount = p.operations;
+  return stack.back();
+}
+
+static z3::expr z3ExprFromTokens(z3::context &Z3Ctx,
+                                 const veque::veque<Token> &tokens, int BitWidth,
+                                 std::vector<std::string> &Variables,
+                                 std::map<std::string, llvm::Type *> &VarTypes,
+                                 std::map<std::string, z3::expr *> &VarMap);
+
 z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
                              int BitWidth, std::vector<std::string> &Variables,
                              std::map<std::string, llvm::Type *> &VarTypes,
@@ -1110,6 +1317,119 @@ z3::expr getZ3ExprFromString(z3::context &Z3Ctx, std::string &expr,
   if (!TokOk)
     throw z3::exception("[getZ3ExprFromString] unsupported token");
 
+  return z3ExprFromTokens(Z3Ctx, tokens, BitWidth, Variables, VarTypes, VarMap);
+}
+
+namespace {
+enum class ReadTokens { Ok, Unreadable, ViaText };
+
+// exprToTokens(renderTokens(in) with ** as #, detectVariables, VNames),
+// from the tokens: ViaText for raw text and names that are better read as
+// text, Unreadable where the text has a token the reader rejects.
+ReadTokens readTokens(const LSiMBA::MBA::Tokens &in, veque::veque<Token> &tokens,
+                      std::vector<std::string> &VNames) {
+  for (const auto &t : in) {
+    switch (t.kind) {
+    case LSiMBA::MBA::Token::Op:
+      pushOperatorToken(t.op == 'P' ? '#' : t.op, tokens);
+      break;
+    case LSiMBA::MBA::Token::Num:
+      tokens.push_back(
+          Token{Token::Type::Number, LSiMBA::MBA::renderTokens(LSiMBA::MBA::Tokens{t})});
+      break;
+    case LSiMBA::MBA::Token::Raw:
+      return ReadTokens::ViaText;
+    case LSiMBA::MBA::Token::Var: {
+      // The reader's scan over the name's characters: the first listed
+      // name that starts there, else a run of digits, else nothing it
+      // knows (a name cannot reach past its end: the next character is an
+      // operator).
+      const std::string &name = t.name;
+      if (name.find("sext[") != std::string::npos ||
+          name.find("zext[") != std::string::npos)
+        return ReadTokens::ViaText;
+      const char *p = name.c_str(), *end = p + name.size();
+      while (p < end) {
+        int Index = isVariable(p, &VNames);
+        if (Index != -1 && p + VNames[Index].size() <= end) {
+          auto v = Token{Token::Type::Variable, VNames[Index]};
+          v.ArgIndex = Index;
+          tokens.push_back(v);
+          p += VNames[Index].size();
+        } else if (Index != -1) {
+          return ReadTokens::ViaText;
+        } else if (isdigit(*p)) {
+          const char *b = p;
+          while (p < end && isdigit(*p))
+            ++p;
+          tokens.push_back(Token{Token::Type::Number, std::string(b, p)});
+        } else if (isblank(*p)) {
+          ++p;
+        } else {
+          return ReadTokens::Unreadable;
+        }
+      }
+      break;
+    }
+    }
+  }
+  return ReadTokens::Ok;
+}
+
+bool sameTokens(const veque::veque<Token> &a, const veque::veque<Token> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (a[i].type != b[i].type || a[i].str != b[i].str ||
+        a[i].precedence != b[i].precedence || a[i].unary != b[i].unary ||
+        a[i].rightAssociative != b[i].rightAssociative ||
+        (a[i].type == Token::Type::Variable && a[i].ArgIndex != b[i].ArgIndex))
+      return false;
+  return true;
+}
+} // namespace
+
+z3::expr getZ3ExprFromTokens(z3::context &Z3Ctx, const LSiMBA::MBA::Tokens &in,
+                             int BitWidth, std::vector<std::string> &Variables,
+                             std::map<std::string, llvm::Type *> &VarTypes,
+                             std::map<std::string, z3::expr *> &VarMap) {
+  veque::veque<Token> tokens;
+  ReadTokens r = readTokens(in, tokens, Variables);
+  if (r == ReadTokens::ViaText) {
+    std::string text = LSiMBA::MBA::renderTokens(in);
+    return getZ3ExprFromString(Z3Ctx, text, BitWidth, Variables, VarTypes, VarMap);
+  }
+  if (LSiMBA::MBA::textCheckEnabled()) {
+    std::string text = LSiMBA::MBA::renderTokens(in);
+    replace_all(text, "**", "#");
+    veque::veque<Token> viaText;
+    bool TokOk = true;
+    exprToTokens(text, viaText, true, &Variables, &TokOk);
+    if (TokOk != (r == ReadTokens::Ok) || (TokOk && !sameTokens(tokens, viaText))) {
+      fprintf(stderr, "SIMBA_TEXT_CHECK: getZ3ExprFromTokens differs from the text "
+                      "way for %s\n", text.c_str());
+      abort();
+    }
+  }
+  if (r == ReadTokens::Unreadable)
+    throw z3::exception("[getZ3ExprFromString] unsupported token");
+  return z3ExprFromTokens(Z3Ctx, tokens, BitWidth, Variables, VarTypes, VarMap);
+}
+
+z3::expr getZ3ExprFromTree(z3::context &Z3Ctx, const LSiMBA::MBA::Node &n,
+                           int BitWidth, std::vector<std::string> &Variables,
+                           std::map<std::string, llvm::Type *> &VarTypes,
+                           std::map<std::string, z3::expr *> &VarMap) {
+  LSiMBA::MBA::Tokens toks;
+  LSiMBA::MBA::treeTokens(n, toks);
+  return getZ3ExprFromTokens(Z3Ctx, toks, BitWidth, Variables, VarTypes, VarMap);
+}
+
+static z3::expr z3ExprFromTokens(z3::context &Z3Ctx,
+                                 const veque::veque<Token> &tokens, int BitWidth,
+                                 std::vector<std::string> &Variables,
+                                 std::map<std::string, llvm::Type *> &VarTypes,
+                                 std::map<std::string, z3::expr *> &VarMap) {
   veque::veque<Token> queue;
   shuntingYard(tokens, queue);
 

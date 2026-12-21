@@ -12,10 +12,13 @@
 // fast-check remains the sound gate.
 #pragma once
 
+#include <memory>
 #include <string>
 
 namespace LSiMBA {
 namespace MBA {
+
+class Node;
 
 // Compare orig and simp on numSamples random assignments (default 100,
 // deterministic splitmix64 sequence). Prints a counterexample and returns
@@ -29,6 +32,16 @@ bool fastCheckEquivalent(const std::string &orig, const std::string &simp,
 // backend unavailable).
 bool proveEquivalent(const std::string &orig, const std::string &simp,
                      int bitCount);
+
+// The same for trees: as on orig.toString() and simp.toString().
+bool fastCheckEquivalent(const Node &orig, const Node &simp, int bitCount,
+                         int numSamples = 100, bool quiet = false);
+bool proveEquivalent(const Node &orig, const Node &simp, int bitCount);
+// fastCheckEquivalent on the parsed sides (parse(text, bitCount) of each;
+// null: did not parse). It numbers the trees' variables.
+bool fastCheckEquivalentParsed(const std::shared_ptr<Node> &orig,
+                               const std::shared_ptr<Node> &simp, int bitCount,
+                               int numSamples = 100);
 
 } // namespace MBA
 } // namespace LSiMBA

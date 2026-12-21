@@ -25,9 +25,14 @@
 #ifndef SIMPLIFIER_ROUTER_H
 #define SIMPLIFIER_ROUTER_H
 
+#include <memory>
 #include <string>
 
 namespace LSiMBA {
+
+namespace MBA {
+class Node;
+}
 
 // Outcome of routing an MBA string to the --simplifier selection.
 enum class RouteResult {
@@ -53,6 +58,15 @@ RouteResult RouteSimplify(const std::string &MBA, std::string &SimpMBA,
                           int bitCount, bool useZ3, bool fastCheck,
                           bool runParallel, bool checkLinear,
                           bool autoFallback = true);
+
+// RouteSimplify for a tree (the core API): the same routing and results,
+// with SimpMBA the tree the text result parses to (at bitCount, constants
+// as written). The native, msimba and general routes take the tree; the
+// external route, the auto-fallback and --walk-sub-ast go through text.
+RouteResult RouteSimplifyTree(const std::shared_ptr<MBA::Node> &MBA,
+                              std::shared_ptr<MBA::Node> &SimpMBA, int bitCount,
+                              bool useZ3, bool fastCheck, bool runParallel,
+                              bool autoFallback = true);
 
 // LLVM paths: try the selected simplifier on a string expression extracted
 // from an AST (getASTAsString). Returns true if a replacement was produced

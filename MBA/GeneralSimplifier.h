@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include "LinearSimplifier.h"
 #include "Node.h"
+#include "TreeText.h"
 #include "Parser.h"
 
 namespace LSiMBA {
@@ -43,6 +45,22 @@ class GeneralSimplifier {
   // or "" to signal the caller should run the full iterative simplify().
   // Never returns a wrong result: every returned string is fast-check verified.
   std::string simplifyDirect(const std::string &expr);
+
+  // The expression to simplify, as its text would give it: its tokens and
+  // its parse with or without reducing the constants.
+  struct Input {
+    Tokens tokens;
+    std::function<std::shared_ptr<Node>(bool reduceConstants)> parse;
+    std::function<std::string()> text; // for the Z3 proof
+    std::shared_ptr<Node> tree;        // fromTree: the tree
+  };
+  static Input fromText(const std::string &expr, int bitCount);
+  static Input fromTree(const std::shared_ptr<Node> &expr, int bitCount);
+
+  // simplify() and simplifyDirect() on an Input: the simplified tree (what
+  // the text result prints from), or null for "".
+  std::shared_ptr<Node> simplify(const Input &in, bool useZ3);
+  std::shared_ptr<Node> simplifyDirect(const Input &in);
 
  private:
   int bitCount;
@@ -124,7 +142,7 @@ class GeneralSimplifier {
   // string (deterministic, stateless w.r.t. the tree), so reusing its output
   // for an identical key is sound. A cached value equal to the key is a fixed
   // point, so it lets us skip the solver AND the changed-comparison entirely.
-  std::unordered_map<std::string, std::string> linearSimplifyMemo;
+  std::unordered_map<Tokens, Tokens, TextHash, TextEqual> linearSimplifyMemo;
   bool linMemoEnabled = false;
   // Phase 2: when true (default), simplify() tries the direct single-pass
   // first and returns it if verified, else falls back to the full iterative
@@ -139,6 +157,7 @@ class GeneralSimplifier {
   std::vector<int> getGroupSizes() const;
   std::vector<std::vector<int>> getVariableCombinations() const;
   std::string getBasisExpression(int idx) const;
+  void appendBasisExpression(int idx, Tokens &out) const;
   bool areVariablesTrue(int n, const std::vector<int> &variables) const;
   void subtractCoefficient(std::vector<int64_t> &resultVector, int64_t coeff, int firstStart,
                            const std::vector<int> &variables, int groupsize);
@@ -173,13 +192,21 @@ class GeneralSimplifier {
                              const std::shared_ptr<Node> &parent, bool noRefactor = false,
                              bool noSubst = false);
   bool verifyUsingZ3(const std::string &orig, const std::string &simpl);
+  bool verifyUsingZ3(const Input &orig, const std::shared_ptr<Node> &simpl);
   bool checkVerify(const std::string &orig, const std::shared_ptr<Node> &simplTree);
+  bool checkVerify(const Input &orig, const std::shared_ptr<Node> &simplTree);
 };
 
 // Simplify the given expression with the given number of bits.
 std::string simplifyMba(const std::string &expr, int bitCount, bool useZ3 = false,
                         bool modRed = false, int verifBitCount = -1,
                         int timeoutSec = 25);
+
+// simplifyMba for a tree: the result is the tree its text result parses to,
+// parse(text, bitCount) (null for "").
+std::shared_ptr<Node> simplifyMba(const std::shared_ptr<Node> &expr, int bitCount,
+                                  bool useZ3 = false, bool modRed = false,
+                                  int verifBitCount = -1, int timeoutSec = 25);
 
 } // namespace MBA
 } // namespace LSiMBA

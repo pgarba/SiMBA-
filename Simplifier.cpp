@@ -12,6 +12,7 @@
 
 #include <math.h>
 #include <atomic>
+#include <cassert>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -21,6 +22,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <stdexcept>
@@ -29,6 +31,9 @@
 #include <vector>
 
 #include "BitwiseList.h"
+#include "MBA/Node.h"
+#include "MBA/Parser.h"
+#include "MBA/TreeText.h"
 #include "CSiMBA.h"
 #include "MBAChecker.h"
 #include "Modulo.h"
@@ -98,6 +103,56 @@ Simplifier::Simplifier(int bitCount, bool runParallel, int VNumber,
   this->initialResultVector = this->resultVector;
 
   this->init_groupsizes();
+}
+
+namespace {
+// Whether the text constructor's variable scan (VarAndConstsRegEx) would
+// find `name` as one variable.
+bool scansAsOneVariable(const std::string &name) {
+  if (name.empty() || !isalpha(static_cast<unsigned char>(name[0])))
+    return false;
+  for (char c : name)
+    if (!isalnum(static_cast<unsigned char>(c)) && c != '_')
+      return false;
+  return true;
+}
+} // namespace
+
+Simplifier::Simplifier(int bitCount, bool runParallel,
+                       const std::shared_ptr<MBA::Node> &expr)
+    : bitCount(0), vnumber(0), SP64(MBA::printedFirstChar(*expr)) {
+  std::vector<std::string> names;
+  expr->collectVariables(names);
+  for (auto &n : names)
+    if (!scansAsOneVariable(n)) {
+      // Names the text scan would read differently: take the text way.
+      this->init(bitCount, runParallel, expr->toString());
+      return;
+    }
+
+  this->groupsizes = {1};
+  this->bitCount = bitCount;
+  this->modulus = getModulus(bitCount);
+  this->originalExpression = "";
+  this->RunParallel = runParallel;
+  this->MaxThreadCount = thread::hardware_concurrency();
+  std::sort(names.begin(), names.end());
+  this->originalVariables = names;
+  this->vnumber = names.size();
+  this->init_groupsizes();
+
+  // The truth table, as init_result_vector computes it from the text.
+  this->inputTree = expr->getCopy();
+  this->inputTree->enumerateVariables(this->originalVariables);
+  this->resultVector.clear();
+  std::vector<uint64_t> par(this->vnumber);
+  for (int i = 0; i < (1 << this->vnumber); i++) {
+    for (int j = 0; j < this->vnumber; j++)
+      par[j] = (i >> j) & 1;
+    this->resultVector.push_back(
+        APInt(bitCount, this->inputTree->eval(par), false, true));
+  }
+  this->initialResultVector = this->resultVector;
 }
 
 void Simplifier::init(int bitCount, bool runParallel, const std::string &expr) {
@@ -260,8 +315,8 @@ bool Simplifier::external_simplifier(
   return true;
 }
 
-bool Simplifier::simplify(std::string &simp_exp, bool useZ3, bool fastCheck) {
-  std::string simpl;
+Simplifier::LinComb Simplifier::simplifyLinComb() {
+  LinComb simpl;
 
   if (this->vnumber > 3) {
     simpl = this->simplify_generic();
@@ -277,6 +332,20 @@ bool Simplifier::simplify(std::string &simp_exp, bool useZ3, bool fastCheck) {
       this->try_refine(simpl);
     }
   }
+  return simpl;
+}
+
+bool Simplifier::simplify(std::string &simp_exp, bool useZ3, bool fastCheck) {
+  if (this->inputTree) {
+    // Built from a tree: check on the tree, write the result as text.
+    std::shared_ptr<MBA::Node> tree;
+    bool Result = this->simplify(tree, useZ3, fastCheck);
+    simp_exp = tree ? tree->toString() : "";
+    return Result;
+  }
+
+  LinComb e = this->simplifyLinComb();
+  std::string simpl = this->render(e, /*xNames=*/true);
 
   // Do fast verify
   bool Result = true;
@@ -287,7 +356,7 @@ bool Simplifier::simplify(std::string &simp_exp, bool useZ3, bool fastCheck) {
   }
 
   // Replace variables back
-  this->replace_variables_back(simpl);
+  simpl = this->render(e, /*xNames=*/false);
   this->replace_variables_back(originalExpression);
 
   if (Result && useZ3 &&
@@ -301,6 +370,316 @@ bool Simplifier::simplify(std::string &simp_exp, bool useZ3, bool fastCheck) {
   simp_exp = simpl;
 
   return Result;
+}
+
+bool Simplifier::simplify(std::shared_ptr<MBA::Node> &simp, bool useZ3,
+                          bool fastCheck) {
+  if (!this->inputTree) {
+    // Built from text (or a tree with names only the text reads right).
+    std::string text;
+    bool Result = this->simplify(text, useZ3, fastCheck);
+    simp = text.empty() ? nullptr : MBA::parse(text, bitCount);
+    return Result;
+  }
+
+  LinComb e = this->simplifyLinComb();
+  bool Result = !fastCheck || this->probably_equivalent_tree(e);
+  simp = this->buildTree(e, /*reduceConstants=*/true);
+  // The Z3 check as on the texts: the result as written and the input as
+  // printed.
+  MBA::Tokens inputTokens;
+  if (Result && useZ3)
+    MBA::treeTokens(*this->inputTree, inputTokens);
+  if (Result && useZ3 &&
+      !proveReplacement(this->renderTokens(e), inputTokens, this->bitCount,
+                        this->originalVariables)) {
+    printf(
+        "[Error] Simplified expression is not equivalent "
+        "to original one!");
+    Result = false;
+  }
+  return Result;
+}
+
+namespace {
+// The bitwise list for n variables.
+const std::vector<std::string> &bitwiseList(int n) {
+  return n == 1 ? Bitwise_List_1 : n == 2 ? Bitwise_List_2 : Bitwise_List_3;
+}
+
+// Each list entry parsed once, with its variables X[k].
+const MBA::Node &entryTree(int listVars, int entry) {
+  static const std::vector<std::vector<std::shared_ptr<MBA::Node>>> trees = [] {
+    std::vector<std::vector<std::shared_ptr<MBA::Node>>> t(4);
+    for (int n = 1; n <= 3; ++n)
+      for (auto &e : bitwiseList(n))
+        t[n].push_back(MBA::parse(e, 64, false));
+    return t;
+  }();
+  return *trees[listVars][entry];
+}
+
+// A copy of `n` at the given width with X[k] renamed to names[k].
+std::shared_ptr<MBA::Node> instantiate(const MBA::Node &n, int bitCount,
+                                       bool reduceConstants,
+                                       const std::vector<std::string> &names) {
+  auto r = std::make_shared<MBA::Node>(n.type, bitCount, reduceConstants);
+  r->constant = n.constant;
+  if (n.type == MBA::NodeType::VARIABLE)
+    r->vname = names[std::stoi(n.vname.substr(2))];
+  for (auto &c : n.children)
+    r->children.push_back(instantiate(*c, bitCount, reduceConstants, names));
+  return r;
+}
+} // namespace
+
+std::string Simplifier::nameOf(int i, bool xNames) {
+  return xNames ? this->get_vname(i) : this->originalVariables[i];
+}
+
+std::string Simplifier::entryText(const Term &t) const {
+  std::string e = bitwiseList(t.listVars)[t.entry];
+  if (t.toggle)
+    e = e[0] == '~' ? e.substr(1) : "~" + e;
+  return e;
+}
+
+std::string Simplifier::termText(const Term &t, bool xNames) {
+  if (t.kind == Term::Constant)
+    return std::to_string(t.value);
+  std::string body;
+  if (t.kind == Term::Conjunction) {
+    for (size_t i = 0; i < t.vars.size(); ++i)
+      body += (i ? "&" : "") + this->nameOf(t.vars[i], xNames);
+    if (t.vars.size() > 1)
+      body = "(" + body + ")";
+  } else {
+    // Each X[k] of the entry becomes the name of variable vars[k], in one
+    // pass (renaming one at a time would rename a new name again).
+    std::string e = this->entryText(t);
+    for (size_t i = 0; i < e.size(); ++i) {
+      if (e.compare(i, 2, "X[") == 0) {
+        size_t close = e.find(']', i);
+        body += this->nameOf(t.vars[std::stoi(e.substr(i + 2, close - i - 2))], xNames);
+        i = close;
+      } else {
+        body += e[i];
+      }
+    }
+  }
+  return t.hasCoeff ? std::to_string(t.value) + "*" + body : body;
+}
+
+std::string Simplifier::render(const LinComb &e, bool xNames) {
+  std::string text;
+  for (size_t i = 0; i < e.terms.size(); ++i)
+    text += (i ? "+" : "") + this->termText(e.terms[i], xNames);
+  if (e.bare && this->wrapped(e))
+    text = text.substr(1, text.size() - 2);
+  return text;
+}
+
+// The tables' entries as tokens (with their X[k] names), built once.
+static const std::vector<MBA::Tokens> &bitwiseTokens(int n) {
+  static std::vector<MBA::Tokens> lists[4];
+  static std::once_flag once[4];
+  std::call_once(once[n], [n] {
+    for (auto &e : bitwiseList(n)) {
+      MBA::Tokens t;
+      bool ok = MBA::lexTokens(e, t);
+      (void)ok;
+      assert(ok && "bitwise table entry not in the parser's notation");
+      lists[n].push_back(std::move(t));
+    }
+  });
+  return lists[n];
+}
+
+MBA::Tokens Simplifier::renderTokens(const LinComb &e) {
+  MBA::Tokens out;
+  for (size_t i = 0; i < e.terms.size(); ++i) {
+    const Term &t = e.terms[i];
+    if (i)
+      out.push_back(MBA::Token::mkOp('+'));
+    if (t.kind == Term::Constant) {
+      out.push_back(MBA::Token::mkNum(t.value));
+      continue;
+    }
+    if (t.hasCoeff) {
+      out.push_back(MBA::Token::mkNum(t.value));
+      out.push_back(MBA::Token::mkOp('*'));
+    }
+    if (t.kind == Term::Conjunction) {
+      if (t.vars.size() > 1)
+        out.push_back(MBA::Token::mkOp('('));
+      for (size_t k = 0; k < t.vars.size(); ++k) {
+        if (k)
+          out.push_back(MBA::Token::mkOp('&'));
+        out.push_back(MBA::Token::mkVar(this->nameOf(t.vars[k], false)));
+      }
+      if (t.vars.size() > 1)
+        out.push_back(MBA::Token::mkOp(')'));
+      continue;
+    }
+    // The entry (toggled), each X[k] the name of variable vars[k].
+    const MBA::Tokens &entry = bitwiseTokens(t.listVars)[t.entry];
+    size_t start = out.size();
+    if (t.toggle && !(entry[0].kind == MBA::Token::Op && entry[0].op == '~'))
+      out.push_back(MBA::Token::mkOp('~'));
+    for (size_t k = t.toggle && entry[0].kind == MBA::Token::Op && entry[0].op == '~'
+                        ? 1
+                        : 0;
+         k < entry.size(); ++k) {
+      MBA::Token tok = entry[k];
+      if (tok.kind == MBA::Token::Var)
+        tok.name = this->nameOf(t.vars[std::atoi(tok.name.c_str() + 2)], false);
+      out.push_back(std::move(tok));
+    }
+    (void)start;
+  }
+  if (e.bare && this->wrapped(e) && out.size() >= 2) {
+    out.erase(out.begin());
+    out.pop_back();
+  }
+  if (MBA::textCheckEnabled() && MBA::renderTokens(out) != this->render(e, false)) {
+    fprintf(stderr, "SIMBA_TEXT_CHECK: renderTokens differs: %s vs %s\n",
+            MBA::renderTokens(out).c_str(), this->render(e, false).c_str());
+    abort();
+  }
+  return out;
+}
+
+bool Simplifier::wrapped(const LinComb &e) const {
+  if (e.empty())
+    return false;
+  auto front = [&](const Term &t) {
+    if (t.kind == Term::Constant || t.hasCoeff)
+      return '0'; // a digit
+    if (t.kind == Term::Conjunction)
+      return t.vars.size() > 1 ? '(' : 'X';
+    return this->entryText(t)[0];
+  };
+  auto back = [&](const Term &t) {
+    if (t.kind == Term::Constant)
+      return '0';
+    if (t.kind == Term::Conjunction)
+      return t.vars.size() > 1 ? ')' : ']';
+    return this->entryText(t).back();
+  };
+  return front(e.terms.front()) == '(' && back(e.terms.back()) == ')';
+}
+
+std::shared_ptr<MBA::Node> Simplifier::buildTree(const LinComb &e,
+                                                 bool reduceConstants) {
+  using MBA::Node;
+  using MBA::NodeType;
+  auto node = [&](NodeType t) {
+    return std::make_shared<Node>(t, bitCount, reduceConstants);
+  };
+  auto constant = [&](uint64_t v) {
+    auto c = node(NodeType::CONSTANT);
+    c->constant = MBA::MBAValue(128, v);
+    return c;
+  };
+  auto variable = [&](int i) {
+    auto v = node(NodeType::VARIABLE);
+    v->vname = this->originalVariables[i];
+    return v;
+  };
+  auto term = [&](const Term &t) -> std::shared_ptr<Node> {
+    if (t.kind == Term::Constant)
+      return constant(t.value);
+    std::shared_ptr<Node> body;
+    if (t.kind == Term::Conjunction) {
+      if (t.vars.size() == 1) {
+        body = variable(t.vars[0]);
+      } else {
+        body = node(NodeType::CONJUNCTION);
+        for (int v : t.vars)
+          body->children.push_back(variable(v));
+      }
+    } else {
+      std::vector<std::string> names;
+      for (int v : t.vars)
+        names.push_back(this->originalVariables[v]);
+      const Node &entry = entryTree(t.listVars, t.entry);
+      // Toggling the outer '~' of the text: every entry that starts with '~'
+      // is '~' applied to all of the rest.
+      bool negated = bitwiseList(t.listVars)[t.entry][0] == '~';
+      if (t.toggle && negated) {
+        body = instantiate(*entry.children[0], bitCount, reduceConstants, names);
+      } else {
+        body = instantiate(entry, bitCount, reduceConstants, names);
+        if (t.toggle) {
+          auto n = node(NodeType::NEGATION);
+          n->children = {body};
+          body = n;
+        }
+      }
+    }
+    if (!t.hasCoeff)
+      return body;
+    auto p = node(NodeType::PRODUCT);
+    p->children = {constant(t.value), body};
+    return p;
+  };
+  if (e.terms.size() == 1)
+    return term(e.terms[0]);
+  auto sum = node(NodeType::SUM);
+  for (auto &t : e.terms)
+    sum->children.push_back(term(t));
+  return sum;
+}
+
+bool Simplifier::probably_equivalent_tree(const LinComb &e) {
+  auto result = this->buildTree(e, /*reduceConstants=*/true);
+  result->enumerateVariables(this->originalVariables);
+  auto f = [&](MBA::Node &n, llvm::SmallVector<APInt, 16> &par) {
+    std::vector<uint64_t> x;
+    for (auto &v : par)
+      x.push_back(v.getZExtValue());
+    return n.eval(x);
+  };
+  auto checkSample = [&](llvm::SmallVector<APInt, 16> &s) -> bool {
+    return f(*this->inputTree, s) == f(*result, s);
+  };
+  auto makeSample = [&](uint64_t fill, int hot, uint64_t hotVal) {
+    llvm::SmallVector<APInt, 16> s;
+    for (int j = 0; j < this->vnumber; j++) {
+      uint64_t v = (j == hot) ? hotVal : fill;
+      s.push_back(APInt(this->modulus.getBitWidth(), v)
+                      .urem(this->modulus)
+                      .zextOrTrunc(bitCount));
+    }
+    return s;
+  };
+  // The samples of probably_equivalent, in its order.
+  const uint64_t allOnes = (this->modulus - 1).getZExtValue();
+  auto s = makeSample(0, -1, 0);
+  if (!checkSample(s))
+    return false;
+  s = makeSample(allOnes, -1, allOnes);
+  if (!checkSample(s))
+    return false;
+  for (int j = 0; j < this->vnumber; j++) {
+    s = makeSample(0, j, 1);
+    if (!checkSample(s))
+      return false;
+    s = makeSample(0, j, allOnes);
+    if (!checkSample(s))
+      return false;
+  }
+  llvm::SmallVector<APInt, 16> par;
+  for (int i = 0; i < NUM_TEST_CASES; i++) {
+    par.clear();
+    for (int j = 0; j < this->vnumber; j++)
+      par.push_back(APInt(this->modulus.getBitWidth(), SP64.next())
+                        .urem(this->modulus)
+                        .zextOrTrunc(bitCount));
+    if (!checkSample(par))
+      return false;
+  }
+  return true;
 }
 
 bool Simplifier::verify_mba_unsat(std::string &expr0, std::string &expr1) {
@@ -530,9 +909,8 @@ bool Simplifier::is_double_modulo(llvm::APInt &a, llvm::APInt &b) {
   return B2 == A || B2 == A + M;
 }
 
-std::string Simplifier::append_term_refinement(
-    std::string &expr, const std::vector<std::string> &bitwiseList,
-    const APInt &r1, bool IsrAlt, const APInt &rAlt) {
+void Simplifier::append_term_refinement(LinComb &expr, const APInt &r1,
+                                        bool IsrAlt, const APInt &rAlt) {
   std::vector<APInt> t;
   for (auto &r2 : this->resultVector) {
     auto r2_ex = r2.sextOrTrunc(r1.getBitWidth());
@@ -543,39 +921,34 @@ std::string Simplifier::append_term_refinement(
     }
   }
 
-  auto index = this->get_bitwise_index_for_vector(t, 0);
-  if (r1 == 1) {
-    return expr + bitwiseList[index] + "+";
+  Term term;
+  term.kind = Term::Entry;
+  term.listVars = this->vnumber;
+  term.entry = this->get_bitwise_index_for_vector(t, 0);
+  for (int k = 0; k < this->vnumber; k++)
+    term.vars.push_back(k);
+  if (!(r1 == 1)) {
+    term.hasCoeff = true;
+    term.value = r1.getZExtValue();
   }
-
-  return expr + to_string(r1.getZExtValue()) + "*" + bitwiseList[index] + "+";
+  expr.terms.push_back(term);
 }
 
-std::string Simplifier::expression_for_each_unique_value(
-    std::vector<APInt> &resultSet,
-    const std::vector<std::string> &bitwiseList) {
-  std::string expr = "";
+Simplifier::LinComb
+Simplifier::expression_for_each_unique_value(std::vector<APInt> &resultSet) {
+  LinComb expr;
   for (auto &r : resultSet) {
     if (r.isZero() == false) {
-      expr = this->append_term_refinement(expr, bitwiseList, r, false,
-                                          APInt(bitCount, 0));
+      this->append_term_refinement(expr, r, false, APInt(bitCount, 0));
     }
   }
-
-  // Get rid of '+' at the end.
-  expr = expr.substr(0, expr.size() - 1);
-
-  // If we only have 1 term, get rid of parentheses, if present.
-  if (resultSet.size() == 1 && expr.front() == '(' && expr.back() == ')') {
-    expr = expr.substr(1, expr.size() - 1);
-  }
-
+  // (The text stripped a '(' here when resultSet held one value; every
+  // caller has two or more.)
   return expr;
 }
 
-std::string Simplifier::try_find_negated_single_expression(
-    std::vector<APInt> &resultSet,
-    const std::vector<std::string> &bitwiseList) {
+Simplifier::LinComb Simplifier::try_find_negated_single_expression(
+    std::vector<APInt> &resultSet) {
   if (resultSet.size() != 2) {
     llvm::report_fatal_error("resultSet.size() != 2");
   }
@@ -587,7 +960,7 @@ std::string Simplifier::try_find_negated_single_expression(
   auto bDouble = this->is_double_modulo(b, a);
 
   if (!aDouble && !bDouble) {
-    return "";
+    return {};
   }
 
   // Make sure that b is double a.
@@ -598,7 +971,7 @@ std::string Simplifier::try_find_negated_single_expression(
   }
 
   if (this->resultVector[0] == b) {
-    return "";
+    return {};
   }
 
   auto coeff = this->mod_red(-a, true);
@@ -608,24 +981,24 @@ std::string Simplifier::try_find_negated_single_expression(
     t.push_back(APInt(bitCount, r == b));
   }
 
-  auto index = this->get_bitwise_index_for_vector(t, 0);
-  auto e = bitwiseList[index];
-  if (e[0] == '~') {
-    e = e.substr(1, e.size() - 1);
-  } else {
-    e = "~" + e;
+  Term term;
+  term.kind = Term::Entry;
+  term.listVars = this->vnumber;
+  term.entry = this->get_bitwise_index_for_vector(t, 0);
+  term.toggle = true;
+  for (int k = 0; k < this->vnumber; k++)
+    term.vars.push_back(k);
+  if (!(coeff == 1)) {
+    term.hasCoeff = true;
+    term.value = coeff.getZExtValue();
   }
-
-  if (coeff == 1) {
-    return e;
-  }
-
-  return to_string(coeff.getZExtValue()) + "*" + e;
+  LinComb e;
+  e.terms.push_back(term);
+  return e;
 }
 
-std::string Simplifier::try_eliminate_unique_value(
-    std::vector<llvm::APInt> &uniqueValues,
-    const std::vector<std::string> &bitwiseList) {
+Simplifier::LinComb Simplifier::try_eliminate_unique_value(
+    std::vector<llvm::APInt> &uniqueValues) {
   int l = uniqueValues.size();
 
   // NOTE: Would be possible also for higher l, implementation is generic.
@@ -638,10 +1011,10 @@ std::string Simplifier::try_eliminate_unique_value(
 
         if (this->is_sum_modulo(uniqueValues[i], uniqueValues[j],
                                 uniqueValues[k])) {
-          std::string simpler = "";
+          LinComb simpler;
           for (int i1 = i; i1 <= j; i1++) {
-            simpler = this->append_term_refinement(
-                simpler, bitwiseList, uniqueValues[i1], true, uniqueValues[k]);
+            this->append_term_refinement(simpler, uniqueValues[i1], true,
+                                         uniqueValues[k]);
           }
 
           if (l > 3) {
@@ -669,12 +1042,11 @@ std::string Simplifier::try_eliminate_unique_value(
               It = std::remove(resultSet.begin(), resultSet.end(), r1);
               resultSet.erase(It);
 
-              simpler = this->append_term_refinement(simpler, bitwiseList, r1,
-                                                     false, APInt(bitCount, 0));
+              this->append_term_refinement(simpler, r1, false,
+                                           APInt(bitCount, 0));
             }
           }
 
-          simpler = simpler.substr(0, simpler.size() - 1);
           return simpler;
         }
       }
@@ -682,7 +1054,7 @@ std::string Simplifier::try_eliminate_unique_value(
   }
 
   if (l < 4) {
-    return "";
+    return {};
   }
 
   // Finally, if we have more than 3 values, try to express one of them as
@@ -705,34 +1077,26 @@ std::string Simplifier::try_eliminate_unique_value(
   for (int i = 0; i < l; i++) {
     if (!(double128(uniqueValues[i]) == SumUniqueValues)) continue;
 
-    std::string simpler = "";
+    LinComb simpler;
     for (int j = 0; j < l; j++) {
       if (i == j) continue;
 
-      simpler = this->append_term_refinement(
-          simpler, bitwiseList, uniqueValues[j], true, uniqueValues[i]);
-
-      // Get rid of '+' at the end.
-      simpler = simpler.substr(0, simpler.size() - 1);
+      this->append_term_refinement(simpler, uniqueValues[j], true,
+                                   uniqueValues[i]);
 
       return simpler;
     }
   }
 
-  return "";
+  return {};
 }
 
-void Simplifier::try_refine(std::string &expr) {
+void Simplifier::try_refine(LinComb &expr) {
   // Use inital result vector.
   this->set_initial_result_vector();
 
   // The number of terms.
-  int count = 1;
-  for (int i = 0; i < expr.length(); i++) {
-    if (expr[i] == '+') {
-      count++;
-    }
-  }
+  int count = expr.terms.size();
 
   // The expression is already as simple as it can be.
   if (count <= 1) {
@@ -747,27 +1111,21 @@ void Simplifier::try_refine(std::string &expr) {
     report_fatal_error("Expression is not simplified");
   }
 
-  auto &bitwiseList = this->get_bitwise_list();
-
   if (l == 2) {
     // (2) If only one nonzero value occurs and the result for all
     // variables being zero is zero, we can find a single expression.
     if (this->resultVector[0] == 0) {
-      auto simpler =
-          this->expression_for_each_unique_value(resultSet, bitwiseList);
-      if (simpler.front() == '(' && simpler.back() == ')') {
-        simpler = simpler.substr(1, simpler.size() - 2);
-        if (simpler != "") {
-          expr = simpler;
-          return;
-        }
+      auto simpler = this->expression_for_each_unique_value(resultSet);
+      if (this->wrapped(simpler)) {
+        simpler.bare = true;
+        expr = simpler;
+        return;
       }
     }
 
     // (3) Check whether we can find one single negated term.
-    auto simpler =
-        this->try_find_negated_single_expression(resultSet, bitwiseList);
-    if (simpler != "") {
+    auto simpler = this->try_find_negated_single_expression(resultSet);
+    if (!simpler.empty()) {
       expr = simpler;
       return;
     }
@@ -800,14 +1158,17 @@ void Simplifier::try_refine(std::string &expr) {
   if (l == 2) {
     // (4) In this case we know that the constant is nonzero since we
     // would have run into the case above otherwise.
-    expr = to_string(constant.getZExtValue()) + "+" +
-           this->expression_for_each_unique_value(resultSet, bitwiseList);
+    LinComb e;
+    e.terms.push_back({Term::Constant, constant.getZExtValue()});
+    for (auto &t : this->expression_for_each_unique_value(resultSet).terms)
+      e.terms.push_back(t);
+    expr = e;
     return;
   }
 
   if (l == 3 && constant == 0) {
     // (5) We can reduce the expression to two terms.
-    expr = this->expression_for_each_unique_value(resultSet, bitwiseList);
+    expr = this->expression_for_each_unique_value(resultSet);
     return;
   }
 
@@ -828,8 +1189,8 @@ void Simplifier::try_refine(std::string &expr) {
   if (l == 4 && constant == 0) {
     // (6) We can still come down to 2 expressions if we can express one
     // value as a sum of the others.
-    auto simpler = this->try_eliminate_unique_value(uniqueValues, bitwiseList);
-    if (simpler != "") {
+    auto simpler = this->try_eliminate_unique_value(uniqueValues);
+    if (!simpler.empty()) {
       expr = simpler;
       return;
     }
@@ -846,24 +1207,28 @@ void Simplifier::try_refine(std::string &expr) {
   if (constant == 0) {
     // (7) Since the previous attempts failed, the best we can do is find
     // three expressions corresponding to the three unique values.
-    expr = this->expression_for_each_unique_value(resultSet, bitwiseList);
+    expr = this->expression_for_each_unique_value(resultSet);
     return;
   }
 
   // (8) Try to reduce the number of unique values by expressing one as a
   // combination of the others.
-  auto simpler = this->try_eliminate_unique_value(uniqueValues, bitwiseList);
-  if (simpler != "") {
+  auto simpler = this->try_eliminate_unique_value(uniqueValues);
+  if (!simpler.empty()) {
     if (constant == 0) {
       expr = simpler;
       return;
     }
-    expr = to_string(constant.getZExtValue()) + "+" + simpler;
+    LinComb e;
+    e.terms.push_back({Term::Constant, constant.getZExtValue()});
+    for (auto &t : simpler.terms)
+      e.terms.push_back(t);
+    expr = e;
     return;
   }
 }
 
-void Simplifier::append_conjunction(std::string &expr, const llvm::APInt &coeff,
+void Simplifier::append_conjunction(LinComb &expr, const llvm::APInt &coeff,
                                     std::vector<int> &variables) {
   if (variables.size() <= 0) {
     report_fatal_error("No variables in append_conjunction");
@@ -873,27 +1238,14 @@ void Simplifier::append_conjunction(std::string &expr, const llvm::APInt &coeff,
     return;
   }
 
+  Term term;
+  term.kind = Term::Conjunction;
+  term.vars = variables;
   if (coeff != 1) {
-    expr += std::to_string(coeff.getZExtValue()) + "*";
+    term.hasCoeff = true;
+    term.value = coeff.getZExtValue();
   }
-
-  // If we have a nontrivial conjunction, we need parentheses.
-  if (variables.size() > 1) {
-    expr += "(";
-  }
-
-  for (int i = 0; i < variables.size(); i++) {
-    expr += this->get_vname(variables[i]) + "&";
-  }
-
-  // Get rid of last '&'.
-  expr = expr.substr(0, expr.size() - 1);
-
-  if (variables.size() > 1) {
-    expr += ")";
-  }
-
-  expr = expr + "+";
+  expr.terms.push_back(term);
 }
 
 bool Simplifier::are_variables_true(int n, std::vector<int> &variables,
@@ -935,9 +1287,9 @@ void Simplifier::subtract_coefficient(const llvm::APInt &coeff, int firstStart,
   }
 }
 
-std::string Simplifier::simplify_generic() {
+Simplifier::LinComb Simplifier::simplify_generic() {
   int l = this->resultVector.size();
-  std::string expr = "";
+  LinComb expr;
 
   // The constant term.
   auto constant = this->mod_red(this->resultVector[0], true);
@@ -947,7 +1299,7 @@ std::string Simplifier::simplify_generic() {
   }
 
   if (!constant.isZero()) {
-    expr += std::to_string(constant.getZExtValue()) + "+";
+    expr.terms.push_back({Term::Constant, constant.getZExtValue()});
   }
 
   // # Append all conjunctions of variables (including trivial conjunctions
@@ -970,82 +1322,71 @@ std::string Simplifier::simplify_generic() {
     this->append_conjunction(expr, coeff, comb);
   }
 
-  if (expr == "") {
-    return "0";
+  if (expr.empty()) {
+    expr.terms.push_back({Term::Constant, 0});
+    return expr;
   }
 
-  // Get rid of last '+'.
-  expr = expr.substr(0, expr.size() - 1);
-
-  // count '+' in expr
-  int count = 0;
-  for (int i = 0; i < expr.size(); i++) {
-    if (expr[i] == '+') {
-      count++;
-    }
-  }
-
-  if (count == 0 && expr[0] == '(' && expr[expr.size() - 1] == ')') {
-    expr = expr.substr(1, expr.size() - 2);
-  }
+  // One term is written without its outer parentheses.
+  if (expr.terms.size() == 1)
+    expr.bare = true;
 
   return expr;
 }
 
-void Simplifier::try_simplify_fewer_variables(std::string &expr) {
-  std::vector<int64_t> occuring;
-
+void Simplifier::try_simplify_fewer_variables(LinComb &expr) {
+  // The variables the expression uses (simplify_generic writes only
+  // conjunctions and a constant).
+  std::vector<int> occuring;
   for (int v = 0; v < this->vnumber; v++) {
-    if (expr.find(this->get_vname(v)) != std::string::npos) {
+    bool used = false;
+    for (auto &t : expr.terms)
+      for (int x : t.vars)
+        used |= x == v;
+    if (used)
       occuring.push_back(v);
-    }
   }
 
-  auto vnumber = occuring.size();
+  int vnumber = occuring.size();
 
   // No function available for more than 3.
   if (vnumber > 3) {
     return;
   }
 
-  // replace var names
-  for (int i = 0; i < vnumber; i++) {
-    std::string vname = this->get_vname(occuring[i]);
-    size_t pos = 0;
-    while ((pos = expr.find(vname, pos)) != std::string::npos) {
-      auto var = string("v") + to_string(i);
-      expr.replace(pos, vname.length(), var);
-      pos += var.length();
-    }
+  // The expression's truth table over those variables (the others are 0).
+  auto tree = this->buildTree(expr, /*reduceConstants=*/true);
+  tree->enumerateVariables(this->originalVariables);
+  std::vector<APInt> innerResults;
+  std::vector<uint64_t> par(this->vnumber, 0);
+  for (int i = 0; i < (1 << vnumber); i++) {
+    for (int j = 0; j < vnumber; j++)
+      par[occuring[j]] = (i >> j) & 1;
+    innerResults.push_back(APInt(bitCount, tree->eval(par), false, true));
   }
 
-  auto innerSimplifier = Simplifier(this->bitCount, this->RunParallel, expr);
+  Simplifier innerSimplifier(this->bitCount, this->RunParallel, vnumber,
+                             innerResults);
+  expr = innerSimplifier.simplifyLinComb();
 
-  // Maybe not needed to set ""
-  // expr = "";
-
-  innerSimplifier.simplify(expr, false, false);
-
-  for (int i = 0; i < vnumber; i++) {
-    std::string var = string("v") + to_string(i);
-    size_t pos = 0;
-    while ((pos = expr.find(var, pos)) != std::string::npos) {
-      expr.replace(pos, var.length(), this->originalVariables[occuring[i]]);
-      pos += var.length();
-    }
-  }
+  // Back to this simplifier's variables.
+  for (auto &t : expr.terms)
+    for (int &x : t.vars)
+      x = occuring[x];
 }
 
-std::string Simplifier::simplify_one_value(
+Simplifier::LinComb Simplifier::simplify_one_value(
     std::vector<llvm::APInt> &resultSet) {
   auto coefficient = *resultSet.begin();
 
   auto It = std::remove(resultSet.begin(), resultSet.end(), coefficient);
   resultSet.erase(It);
 
-  auto simExpre = to_string(
-      this->mod_red(coefficient, coefficient.isSignBitSet()).getZExtValue());
-  return simExpre;
+  LinComb e;
+  e.terms.push_back(
+      {Term::Constant,
+       this->mod_red(coefficient, coefficient.isSignBitSet()).getZExtValue()});
+  return e;
 }
 
 void Simplifier::get_variable_combinations(

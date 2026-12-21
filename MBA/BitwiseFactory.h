@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "TreeText.h"
+
 namespace LSiMBA {
 namespace MBA {
 
@@ -18,12 +20,21 @@ class BitwiseFactory {
   // Values are int64_t: 64-bit expression values overflow int32.
   std::string createBitwise(std::vector<int64_t> vector, bool negated = false,
                             int64_t offset = 0);
+  // The tokens of createBitwise(vector, negated, offset).
+  Tokens createBitwiseTokens(std::vector<int64_t> vector, bool negated = false,
+                             int64_t offset = 0);
 
  private:
   int vnumber;
   std::vector<std::string> variables;
   bool usesDefaultVars;
   std::vector<std::string> table;
+  // The tables' entries as tokens, with the X[i] names (null: not built yet).
+  const std::vector<Tokens> *tableTokens = nullptr;
+  // Whether the names can be put into the tokens one for one: the text
+  // renames X[0], X[1], ... one after another, which differs when a name
+  // contains a later X[j].
+  bool namesAsTokens = true;
   bool tableInit = false;
   bool noTable;
 
@@ -42,6 +53,8 @@ class BitwiseFactory {
                                       int64_t offset);
   std::string createBitwiseUnnegated(const std::vector<int64_t> &vector,
                                      int64_t offset = 0);
+  void createBitwiseUnnegatedTokens(const std::vector<int64_t> &vector,
+                                    int64_t offset, Tokens &out);
 };
 
 } // namespace MBA

@@ -57,6 +57,14 @@ int proveSemiLinear(const std::string &e0, const std::string &e1,
 // as the variable list)? True = in class; false = not recognized (the
 // check only makes the prover abstain when false; it must be sound in the
 // sense "true implies the signature theorem applies to expr").
+// The same on trees (the Z3 terms of their text, built from the trees).
+class Node;
+int proveSemiLinear(const Node &e0, const Node &e1, int bitCount,
+                    const std::vector<std::string> &vars,
+                    unsigned *differingOut = nullptr);
+bool isSemiLinearClass(const Node &expr, int bitCount,
+                       const std::vector<std::string> &vars);
+
 bool isSemiLinearClass(const std::string &expr, int bitCount,
                        const std::vector<std::string> &vars);
 

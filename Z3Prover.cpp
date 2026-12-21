@@ -318,6 +318,38 @@ bool prove(z3::expr conjecture) {
   }
 }
 
+bool proveReplacement(const LSiMBA::MBA::Node &expr0,
+                      const LSiMBA::MBA::Node &expr1, int BitWidth,
+                      std::vector<std::string> &Variables) {
+  LSiMBA::MBA::Tokens t0, t1;
+  LSiMBA::MBA::treeTokens(expr0, t0);
+  LSiMBA::MBA::treeTokens(expr1, t1);
+  return proveReplacement(t0, t1, BitWidth, Variables);
+}
+
+bool proveReplacement(const LSiMBA::MBA::Tokens &expr0,
+                      const LSiMBA::MBA::Tokens &expr1, int BitWidth,
+                      std::vector<std::string> &Variables) {
+  // As below, with the terms built from the tokens.
+  z3::context &Z3Ctx = getProverCtx();
+  std::map<std::string, z3::expr *> VarMap;
+  std::map<std::string, llvm::Type *> VarTypes;
+  bool Result = false;
+  try {
+    auto Z3Exp0 =
+        getZ3ExprFromTokens(Z3Ctx, expr0, BitWidth, Variables, VarTypes, VarMap);
+    auto Z3Exp1 =
+        getZ3ExprFromTokens(Z3Ctx, expr1, BitWidth, Variables, VarTypes, VarMap);
+    Result = prove(((Z3Exp0 != Z3Exp1)));
+  } catch (const z3::exception &E) {
+    Result = false;
+  }
+  for (auto v : VarMap) {
+    delete v.second;
+  }
+  return Result;
+}
+
 bool proveReplacement(std::string &expr0, std::string &expr1, int BitWidth,
                       std::vector<std::string> &Variables) {
   // Use the cached global context (see getProverCtx) instead of creating a

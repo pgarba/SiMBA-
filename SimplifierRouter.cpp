@@ -18,6 +18,7 @@
 #include "MBA/LinearSimplifier.h"
 #include "MBA/MultibitSimplifier.h"
 #include "MBA/Parser.h"
+#include "MBA/TreeText.h"
 #include "MBA/Verify.h"
 #include "Simplifier.h"
 
@@ -622,6 +623,168 @@ RouteResult RouteSimplify(const std::string &MBA, std::string &SimpMBA,
       TryAutoFallback(MBA, SimpMBA, bitCount, useZ3, fastCheck, "external"))
     return RouteResult::SUCCESS;
   return RouteResult::FAILED;
+}
+
+namespace {
+using LSiMBA::MBA::Node;
+
+// getVarCount(expr.toString()), from the tree when the names are ones the
+// text scan reads as one variable each.
+int getVarCountTree(const Node &expr) {
+  std::vector<std::string> names;
+  const_cast<Node &>(expr).collectVariables(names);
+  for (auto &n : names) {
+    bool plain = !n.empty() && std::isalpha(static_cast<unsigned char>(n[0]));
+    for (char c : n)
+      plain &= std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    if (!plain)
+      return getVarCount(const_cast<Node &>(expr).toString());
+  }
+  return static_cast<int>(names.size());
+}
+
+// getAstSize(expr.toString(), bitCount), from the tree.
+int getAstSizeTree(const Node &expr, int bitCount) {
+  auto root = LSiMBA::MBA::reparse(expr, bitCount, true);
+  if (root != nullptr)
+    return root->countNodes();
+  return static_cast<int>(LSiMBA::MBA::printedLength(expr));
+}
+
+std::string effectiveChoiceTree(const Node &expr, int bitCount) {
+  std::string choice = normalizeChoice(currentChoice());
+
+  if (choice == "auto") {
+    if (LSiMBA::MBA::checkLinear(expr, bitCount))
+      return "";
+    if (LSiMBA::MBA::MultibitSimplifier::isSemiLinear(expr))
+      return "msimba";
+    choice = "general";
+  }
+
+  if (choice == "native" || choice.empty())
+    return "";
+  if (choice != "general" && choice != "external" && choice != "msimba") {
+    printf("[!] Unknown --simplifier value '%s' - falling back to native\n",
+           currentChoice().c_str());
+    return "";
+  }
+  return choice;
+}
+
+bool isGatedOutTree(const Node &expr, int bitCount) {
+  if (MaxVarCount > 0) {
+    int vcount = getVarCountTree(expr);
+    if (vcount > MaxVarCount) {
+      printf("[!] Skipped: %d variables (max-var-count %d)\n", vcount,
+             MaxVarCount.getValue());
+      return true;
+    }
+  }
+  if (MinASTSize > 0) {
+    int astSize = getAstSizeTree(expr, bitCount);
+    if (astSize < MinASTSize) {
+      printf("[!] Skipped: AST size %d (min-ast-size %d)\n", astSize,
+             MinASTSize.getValue());
+      return true;
+    }
+  }
+  return false;
+}
+
+// A route's text result as a tree (what parsing it gives), for the routes
+// that work on text (Python, the auto-fallback, --walk-sub-ast).
+std::shared_ptr<Node> fromText(const std::string &res, int bitCount) {
+  return res.empty() ? nullptr : LSiMBA::MBA::parse(res, bitCount);
+}
+} // namespace
+
+RouteResult RouteSimplifyTree(const std::shared_ptr<MBA::Node> &MBA,
+                              std::shared_ptr<MBA::Node> &SimpMBA, int bitCount,
+                              bool useZ3, bool fastCheck, bool runParallel,
+                              bool autoFallback) {
+  (void)runParallel;
+  SimpMBA = nullptr;
+
+  std::string choice = effectiveChoiceTree(*MBA, bitCount);
+  if (choice.empty())
+    return RouteResult::NATIVE;
+
+  if (isGatedOutTree(*MBA, bitCount))
+    return RouteResult::SKIPPED;
+
+  if (choice == "general" && !generalFeasibleAt(bitCount))
+    return RouteResult::NATIVE;
+
+  // The auto-fallback works on text.
+  auto fallback = [&](const std::string &skip) {
+    std::string res;
+    if (autoFallback && isAutoMode() &&
+        TryAutoFallback(MBA->toString(), res, bitCount, useZ3, fastCheck, skip)) {
+      SimpMBA = fromText(res, bitCount);
+      return true;
+    }
+    return false;
+  };
+  auto verified = [&]() {
+    if (fastCheck &&
+        !LSiMBA::MBA::fastCheckEquivalent(*MBA, *SimpMBA, bitCount))
+      return false;
+    return true;
+  };
+
+  if (choice == "msimba") {
+    bool highVar = getVarCountTree(*MBA) >= 6;
+    std::shared_ptr<Node> res;
+    if (!highVar)
+      res = LSiMBA::MBA::MultibitSimplifier::simplify(MBA, bitCount, false);
+    if (!res)
+      return fallback(highVar ? "" : "msimba") ? RouteResult::SUCCESS
+                                               : RouteResult::FAILED;
+    SimpMBA = res;
+    if (!verified())
+      return RouteResult::INVALID;
+    if (useZ3 && !LSiMBA::MBA::proveEquivalent(*MBA, *res, bitCount))
+      return RouteResult::INVALID;
+    return RouteResult::SUCCESS;
+  }
+
+  if (choice == "general") {
+    int tsec = timeout > 0 ? timeout : 25;
+    std::shared_ptr<Node> res =
+        LSiMBA::MBA::simplifyMba(MBA, bitCount, useZ3, false, -1, tsec);
+    if (!res && ShouldWalkSubAST)
+      res = fromText(walkTopLevelTerms(MBA->toString(), bitCount, useZ3, "general"),
+                     bitCount);
+    if (!res)
+      return fallback("general") ? RouteResult::SUCCESS : RouteResult::FAILED;
+    SimpMBA = res;
+    if (!verified())
+      return RouteResult::INVALID;
+    return RouteResult::SUCCESS;
+  }
+
+  // external: Python takes text.
+  std::string text = MBA->toString(), res;
+  bool fb = false;
+  if (runExternalGamba(text, bitCount, useZ3, res, fb)) {
+    SimpMBA = fromText(res, bitCount);
+    if (!SimpMBA || !verified())
+      return RouteResult::INVALID;
+    return RouteResult::SUCCESS;
+  }
+  if (fb)
+    return RouteResult::NATIVE;
+  if (ShouldWalkSubAST) {
+    std::string w = walkTopLevelTerms(text, bitCount, useZ3, "external");
+    if (!w.empty()) {
+      SimpMBA = fromText(w, bitCount);
+      if (!SimpMBA || !verified())
+        return RouteResult::INVALID;
+      return RouteResult::SUCCESS;
+    }
+  }
+  return fallback("external") ? RouteResult::SUCCESS : RouteResult::FAILED;
 }
 
 static bool TrySelectedSimplifierImpl(const std::string &Expr, std::string &SimpMBA,

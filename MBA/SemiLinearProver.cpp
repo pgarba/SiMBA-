@@ -3,6 +3,7 @@
 // safety contract.
 #include "SemiLinearProver.h"
 
+#include <functional>
 #include <map>
 #include <utility>
 
@@ -229,28 +230,45 @@ bool evalBVDirect(z3::expr e, const std::vector<std::string> &vars,
   return true;
 }
 
-} // namespace
+// The Z3 term of one side, from its text or its tree.
+using BuildTerm = std::function<z3::expr(
+    z3::context &, std::vector<std::string> &,
+    std::map<std::string, llvm::Type *> &, std::map<std::string, z3::expr *> &)>;
 
-bool isSemiLinearClass(const std::string &expr, int bitCount,
-                       const std::vector<std::string> &vars) {
+BuildTerm fromText(const std::string &expr, int bitCount) {
+  return [expr, bitCount](z3::context &c, std::vector<std::string> &vars,
+                          std::map<std::string, llvm::Type *> &varTypes,
+                          std::map<std::string, z3::expr *> &varMap) {
+    std::string q = expr;
+    return getZ3ExprFromString(c, q, bitCount, vars, varTypes, varMap);
+  };
+}
+
+BuildTerm fromTree(const Node &expr, int bitCount) {
+  return [&expr, bitCount](z3::context &c, std::vector<std::string> &vars,
+                           std::map<std::string, llvm::Type *> &varTypes,
+                           std::map<std::string, z3::expr *> &varMap) {
+    return getZ3ExprFromTree(c, expr, bitCount, vars, varTypes, varMap);
+  };
+}
+
+bool isSemiLinearClassOf(const BuildTerm &build, const std::vector<std::string> &vars) {
   z3::context c;
   std::map<std::string, llvm::Type *> varTypes;
   std::map<std::string, z3::expr *> varMap;
-  std::string q = expr;
   std::vector<std::string> vcopy = vars;
   // A Z3 sort error while building the expression means "not in the class",
   // not a reason to abort the caller (see proveReplacement in Z3Prover.cpp).
   try {
-    z3::expr e = getZ3ExprFromString(c, q, bitCount, vcopy, varTypes, varMap);
+    z3::expr e = build(c, vcopy, varTypes, varMap);
     return semiLin(e);
   } catch (const z3::exception &) {
     return false;
   }
 }
 
-int proveSemiLinear(const std::string &e0, const std::string &e1,
-                    int bitCount, const std::vector<std::string> &vars,
-                    unsigned *differingOut) {
+int proveSemiLinearOf(const BuildTerm &build0, const BuildTerm &build1, int bitCount,
+                      const std::vector<std::string> &vars, unsigned *differingOut) {
   if (differingOut)
     *differingOut = 0;
   if (bitCount < 1 || bitCount > 64 || vars.empty())
@@ -259,12 +277,11 @@ int proveSemiLinear(const std::string &e0, const std::string &e1,
   z3::context c;
   std::map<std::string, llvm::Type *> varTypes;
   std::map<std::string, z3::expr *> varMap;
-  std::string q0 = e0, q1 = e1;
   std::vector<std::string> vcopy = vars;
   z3::expr s0 = c.bv_val(0, bitCount), s1 = c.bv_val(0, bitCount);
   try {
-    s0 = getZ3ExprFromString(c, q0, bitCount, vcopy, varTypes, varMap);
-    s1 = getZ3ExprFromString(c, q1, bitCount, vcopy, varTypes, varMap);
+    s0 = build0(c, vcopy, varTypes, varMap);
+    s1 = build1(c, vcopy, varTypes, varMap);
   } catch (const z3::exception &) {
     return 2; // abstain
   }
@@ -293,6 +310,31 @@ int proveSemiLinear(const std::string &e0, const std::string &e1,
   return differing == 0 ? 1 : 0;
 }
 
+} // namespace
+
+bool isSemiLinearClass(const std::string &expr, int bitCount,
+                       const std::vector<std::string> &vars) {
+  return isSemiLinearClassOf(fromText(expr, bitCount), vars);
+}
+
+bool isSemiLinearClass(const Node &expr, int bitCount,
+                       const std::vector<std::string> &vars) {
+  return isSemiLinearClassOf(fromTree(expr, bitCount), vars);
+}
+
+int proveSemiLinear(const std::string &e0, const std::string &e1,
+                    int bitCount, const std::vector<std::string> &vars,
+                    unsigned *differingOut) {
+  return proveSemiLinearOf(fromText(e0, bitCount), fromText(e1, bitCount), bitCount,
+                           vars, differingOut);
+}
+
+int proveSemiLinear(const Node &e0, const Node &e1, int bitCount,
+                    const std::vector<std::string> &vars, unsigned *differingOut) {
+  return proveSemiLinearOf(fromTree(e0, bitCount), fromTree(e1, bitCount), bitCount,
+                           vars, differingOut);
+}
+
 } // namespace MBA
 } // namespace LSiMBA
 
@@ -300,6 +342,17 @@ int proveSemiLinear(const std::string &e0, const std::string &e1,
 
 namespace LSiMBA {
 namespace MBA {
+
+bool isSemiLinearClass(const Node &, int, const std::vector<std::string> &) {
+  return false;
+}
+
+int proveSemiLinear(const Node &, const Node &, int, const std::vector<std::string> &,
+                    unsigned *differingOut) {
+  if (differingOut)
+    *differingOut = 0;
+  return 2;
+}
 
 bool isSemiLinearClass(const std::string &expr, int bitCount,
                        const std::vector<std::string> &vars) {

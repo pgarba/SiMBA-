@@ -7,10 +7,26 @@
 
 #include <z3++.h>
 
+#include "MBA/TreeText.h"
+
 /*
   Prove with Z3 that expr0 == expr1 (expensive!)
 */
 bool proveReplacement(std::string &expr0, std::string &expr1, int BitWidth,
+                      std::vector<std::string> &Variables);
+
+/*
+  proveReplacement on expr0.toString() and expr1.toString(), from the trees
+  (the same Z3 terms, see getZ3ExprFromTree).
+*/
+bool proveReplacement(const LSiMBA::MBA::Node &expr0,
+                      const LSiMBA::MBA::Node &expr1, int BitWidth,
+                      std::vector<std::string> &Variables);
+/*
+  proveReplacement on renderTokens(expr0) and renderTokens(expr1).
+*/
+bool proveReplacement(const LSiMBA::MBA::Tokens &expr0,
+                      const LSiMBA::MBA::Tokens &expr1, int BitWidth,
                       std::vector<std::string> &Variables);
 
 

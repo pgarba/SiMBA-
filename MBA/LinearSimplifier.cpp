@@ -5,12 +5,22 @@
 #include <set>
 
 #include "Parser.h"
+#include "TreeText.h"
 
 namespace LSiMBA {
 namespace MBA {
 
 bool checkLinear(const std::string &expr, int bitCount) {
   auto tree = parse(expr, bitCount, false, false, false);
+  if (tree == nullptr)
+    return false;
+  tree->refine();
+  tree->markLinear();
+  return tree->isLinear();
+}
+
+bool checkLinear(const Node &expr, int bitCount) {
+  auto tree = reparse(expr, bitCount, false);
   if (tree == nullptr)
     return false;
   tree->refine();
@@ -26,6 +36,76 @@ int countTerms(const std::string &expr) {
   return c + (expr.empty() || expr[0] != '-' ? 1 : 0);
 }
 
+namespace {
+bool isOpToken(const Token &t, char c) { return t.kind == Token::Op && t.op == c; }
+
+// Calls f on each character of the text the tokens write that can be an
+// operator ('*' twice for **; names and numbers have none, raw text may).
+template <class F> void forEachOpChar(const Tokens &e, F f) {
+  for (const Token &t : e) {
+    if (t.kind == Token::Op) {
+      if (t.op == 'P') {
+        f('*');
+        f('*');
+      } else {
+        f(t.op);
+      }
+    } else if (t.kind == Token::Raw) {
+      for (char c : t.name)
+        f(c);
+    }
+  }
+}
+
+// The tokens of std::to_string(v).
+void appendNumber(Tokens &out, int64_t v) {
+  if (v < 0) {
+    out.push_back(Token::mkOp('-'));
+    out.push_back(Token::mkNum(0 - static_cast<uint64_t>(v)));
+  } else {
+    out.push_back(Token::mkNum(static_cast<uint64_t>(v)));
+  }
+}
+
+// expr[0] == '(' && expr.back() == ')': then expr.substr(1, size - 2).
+void stripOuterParentheses(Tokens &e) {
+  if (!e.empty() && tokensFront(e) == '(' && tokensBack(e) == ')') {
+    if (e.front().kind == Token::Op && e.back().kind == Token::Op &&
+        e.size() >= 2) {
+      e.erase(e.begin());
+      e.pop_back();
+    } else {
+      // Raw text at an end: cut the characters.
+      std::string t = renderTokens(e);
+      t = t.substr(1, t.size() - 2);
+      if (!lexTokens(t, e)) {
+        e.clear();
+        Token raw = Token::mkVar(t);
+        raw.kind = Token::Raw;
+        e.push_back(raw);
+      }
+    }
+  }
+}
+
+void append(Tokens &a, const Tokens &b) { a.insert(a.end(), b.begin(), b.end()); }
+
+bool isSign(const Tokens &e, char c) { return e.size() == 1 && isOpToken(e[0], c); }
+
+bool isZeroText(const Tokens &e) {
+  return e.size() == 1 && e[0].kind == Token::Num && e[0].lo == 0 && e[0].hi == 0;
+}
+} // namespace
+
+int countTerms(const Tokens &expr) {
+  int c = 0;
+  forEachOpChar(expr, [&](char ch) {
+    if (ch == '+' || ch == '-')
+      c++;
+  });
+  return c + (expr.empty() || tokensFront(expr) != '-' ? 1 : 0);
+}
+
 int computeBitwiseComplexity(const Node &root) {
   std::vector<NodeType> types = {NodeType::VARIABLE, NodeType::NEGATION};
   return root.countNodes(&types);
@@ -33,12 +113,25 @@ int computeBitwiseComplexity(const Node &root) {
 
 LinearSimplifier::LinearSimplifier(int bitCount, const std::string &expr, bool modRed,
                                    bool refine, int verifBitCount, Metric metric)
+    : LinearSimplifier(bitCount, parse(expr, bitCount, modRed, false, false), modRed,
+                       refine, verifBitCount, metric) {}
+
+LinearSimplifier::LinearSimplifier(int bitCount, const Tokens &expr, bool modRed,
+                                   bool refine, int verifBitCount, Metric metric)
+    : LinearSimplifier(bitCount, parseTokens(expr, bitCount, modRed), modRed, refine,
+                       verifBitCount, metric) {}
+
+LinearSimplifier::LinearSimplifier(int bitCount, std::shared_ptr<Node> parsed,
+                                   bool modRed, bool refine, int verifBitCount,
+                                   Metric metric)
     : bitCount(bitCount),
       modulus(bitCount >= 64 ? ~0LL : (1LL << bitCount)),
       modRed(modRed), refine(refine),
-      verifBitCount(verifBitCount), metric(metric) {
-  origExpr = expr;
-  tree = parse(expr, bitCount, modRed, false, false);
+      verifBitCount(verifBitCount), metric(metric), tree(std::move(parsed)) {
+  init();
+}
+
+void LinearSimplifier::init() {
   valid = (tree != nullptr);
 
   if (valid) {
@@ -65,14 +158,6 @@ int64_t LinearSimplifier::modInt(int64_t x) const {
   if (bitCount >= 64)
     return x;
   return x % modulus;
-}
-
-int LinearSimplifier::getTermCount(const std::string &expr) const {
-  int c = 0;
-  for (char ch : expr)
-    if (ch == '+' || ch == '-')
-      c++;
-  return c - (expr[0] == '-' ? 1 : 0) + 1;
 }
 
 int64_t LinearSimplifier::prepareConstant(int64_t n) const {
@@ -111,33 +196,33 @@ void LinearSimplifier::initResultVector() {
   }
 }
 
-int LinearSimplifier::computeBitwiseComplexityImpl(const std::string &expr) const {
-  auto node = parse(expr, bitCount, modRed, false, false);
+int LinearSimplifier::computeBitwiseComplexityImpl(const Tokens &expr) const {
+  auto node = parseTokens(expr, bitCount, modRed);
   if (node == nullptr)
     return 0;
   return computeBitwiseComplexity(*node);
 }
 
-int LinearSimplifier::computeAlternationLinear(const std::string &expr) const {
-  auto node = parse(expr, bitCount, modRed, false, false);
+int LinearSimplifier::computeAlternationLinear(const Tokens &expr) const {
+  auto node = parseTokens(expr, bitCount, modRed);
   if (node == nullptr)
     return 0;
   return node->computeAlternationLinear();
 }
 
-int LinearSimplifier::computeMetric(const std::string &e, Metric m, int t) const {
+int LinearSimplifier::computeMetric(const Tokens &e, Metric m, int t) const {
   if (m == Metric::ALTERNATION)
     return computeAlternationLinear(e);
   if (m == Metric::TERMS)
     return t != -1 ? t : countTerms(e);
   if (m == Metric::STRING)
-    return static_cast<int>(e.size());
+    return static_cast<int>(tokensLength(e));
   return computeBitwiseComplexityImpl(e);
 }
 
-void LinearSimplifier::checkSolutionComplexity(const std::string &e, int t,
+void LinearSimplifier::checkSolutionComplexity(const Tokens &e, int t,
                                               int64_t constant) {
-  std::string expr = e;
+  Tokens expr = e;
   if (constant != -1) {
     expr = addConstant(e, constant);
     if (t != -1)
@@ -175,16 +260,16 @@ int LinearSimplifier::getTermCountOfCurrentSolution() const {
   return complVec[m];
 }
 
-std::string LinearSimplifier::getBitwiseExpression(int offset) {
-  return bitwiseFactory->createBitwise(resultVector, false, offset);
+Tokens LinearSimplifier::getBitwiseExpression(int offset) {
+  return bitwiseFactory->createBitwiseTokens(resultVector, false, offset);
 }
 
-std::string LinearSimplifier::getBitwiseForVector(const std::vector<int64_t> &vector, int64_t offset) {
-  return bitwiseFactory->createBitwise(vector, false, offset);
+Tokens LinearSimplifier::getBitwiseForVector(const std::vector<int64_t> &vector, int64_t offset) {
+  return bitwiseFactory->createBitwiseTokens(vector, false, offset);
 }
 
-std::string LinearSimplifier::getNegatedBitwiseForVector(const std::vector<int64_t> &vector) {
-  return bitwiseFactory->createBitwise(vector, true);
+Tokens LinearSimplifier::getNegatedBitwiseForVector(const std::vector<int64_t> &vector) {
+  return bitwiseFactory->createBitwiseTokens(vector, true);
 }
 
 bool LinearSimplifier::isSumModulo(int64_t s1, int64_t s2, int64_t a) const {
@@ -199,54 +284,55 @@ bool LinearSimplifier::isDoubleModulo(int64_t a, int64_t b) const {
   return 2 * b == a || 2 * b == a + modulus;
 }
 
-std::string LinearSimplifier::term(const std::string &bitwise, int64_t coeff, bool first) {
+Tokens LinearSimplifier::term(const Tokens &bitwise, int64_t coeff, bool first) {
   int64_t c = prepareConstant(coeff);
-  std::string termStr;
+  Tokens termToks;
 
   if (!first || c < 0) {
-    termStr += c >= 0 ? "+" : "-";
+    termToks.push_back(Token::mkOp(c >= 0 ? '+' : '-'));
     if (c < 0)
-      c = -c;
+      c = static_cast<int64_t>(0 - static_cast<uint64_t>(c));
   }
 
-  if (c != 1)
-    termStr += std::to_string(c) + "*";
-  termStr += bitwise;
+  if (c != 1) {
+    appendNumber(termToks, c);
+    termToks.push_back(Token::mkOp('*'));
+  }
+  append(termToks, bitwise);
 
-  return termStr;
+  return termToks;
 }
 
-std::string LinearSimplifier::compose(const std::vector<std::string> &bitwises,
-                                     const std::vector<int64_t> &coeffs) {
-  std::string simpl;
+Tokens LinearSimplifier::compose(const std::vector<Tokens> &bitwises,
+                                 const std::vector<int64_t> &coeffs) {
+  Tokens simpl;
   for (size_t i = 0; i < bitwises.size(); ++i)
-    simpl += term(bitwises[i], coeffs[i], i == 0);
+    append(simpl, term(bitwises[i], coeffs[i], i == 0));
   return simpl;
 }
 
-std::string LinearSimplifier::termRefinement(int64_t r1, bool first, int64_t rAlt) {
+Tokens LinearSimplifier::termRefinement(int64_t r1, bool first, int64_t rAlt) {
   std::vector<int64_t> t;
   for (int64_t r2 : resultVector)
     t.push_back(r2 == r1 || (rAlt != -1 && r2 == rAlt) ? 1 : 0);
 
-  std::string bitwise = getBitwiseForVector(t);
+  Tokens bitwise = getBitwiseForVector(t);
   return term(bitwise, r1, first);
 }
 
-std::string LinearSimplifier::expressionForEachUniqueValue(
+Tokens LinearSimplifier::expressionForEachUniqueValue(
     const std::vector<int64_t> &resultSet) {
-  std::string expr;
+  Tokens expr;
   bool first = true;
   for (int64_t r : resultSet) {
     if (r != 0) {
-      expr += termRefinement(r, first);
+      append(expr, termRefinement(r, first));
       first = false;
     }
   }
 
-  if (resultSet.size() == 1 && !expr.empty() && expr[0] == '(' &&
-      expr.back() == ')')
-    expr = expr.substr(1, expr.size() - 2);
+  if (resultSet.size() == 1)
+    stripOuterParentheses(expr);
 
   return expr;
 }
@@ -273,11 +359,10 @@ void LinearSimplifier::tryFindNegatedSingleExpression(
   std::vector<int64_t> t;
   for (int64_t r : resultVector)
     t.push_back(r == b ? 1 : 0);
-  std::string e = getNegatedBitwiseForVector(t);
+  Tokens e = getNegatedBitwiseForVector(t);
 
   e = term(e, -a, true);
-  if (!e.empty() && e[0] == '(' && e.back() == ')')
-    e = e.substr(1, e.size() - 2);
+  stripOuterParentheses(e);
 
   checkSolutionComplexity(e, 1);
 }
@@ -295,9 +380,9 @@ void LinearSimplifier::tryEliminateUniqueValue(const std::vector<int64_t> &uniqu
           continue;
 
         if (isSumModulo(uniqueValues[i], uniqueValues[j], uniqueValues[k])) {
-          std::string simpler;
+          Tokens simpler;
           for (int i1 : {i, j})
-            simpler += termRefinement(uniqueValues[i1], i1 == i, uniqueValues[k]);
+            append(simpler, termRefinement(uniqueValues[i1], i1 == i, uniqueValues[k]));
 
           if (l > 3) {
             std::set<int64_t> resultSet(uniqueValues.begin(), uniqueValues.end());
@@ -308,7 +393,7 @@ void LinearSimplifier::tryEliminateUniqueValue(const std::vector<int64_t> &uniqu
             while (!resultSet.empty()) {
               int64_t r1 = *resultSet.begin();
               resultSet.erase(resultSet.begin());
-              simpler += termRefinement(r1, false);
+              append(simpler, termRefinement(r1, false));
             }
           }
 
@@ -329,12 +414,12 @@ void LinearSimplifier::tryEliminateUniqueValue(const std::vector<int64_t> &uniqu
     if (2 * uniqueValues[i] != sum)
       continue;
 
-    std::string simpler;
+    Tokens simpler;
     bool first = true;
     for (int j = 0; j < l; ++j) {
       if (i == j)
         continue;
-      simpler += termRefinement(uniqueValues[j], first, uniqueValues[i]);
+      append(simpler, termRefinement(uniqueValues[j], first, uniqueValues[i]));
       first = false;
     }
 
@@ -435,7 +520,7 @@ void LinearSimplifier::determineCombOfTwoForCase(
                        c == std::vector<Decision>{Decision::BOTH}
                      ? 1
                      : 0);
-  std::string first = getBitwiseForVector(l1);
+  Tokens first = getBitwiseForVector(l1);
 
   std::vector<int64_t> l2;
   for (const auto &c : caseVec)
@@ -443,10 +528,10 @@ void LinearSimplifier::determineCombOfTwoForCase(
                        c == std::vector<Decision>{Decision::BOTH}
                      ? 1
                      : 0);
-  std::string second =
+  Tokens second =
       secNegated ? getNegatedBitwiseForVector(l2) : getBitwiseForVector(l2);
 
-  std::string e = compose({first, second},
+  Tokens e = compose({first, second},
                           {coeff1, secNegated ? -coeff2 : coeff2});
   checkSolutionComplexity(e, 2);
 }
@@ -538,7 +623,7 @@ void LinearSimplifier::tryFindTwoNegatedExpressions() {
   std::vector<int64_t> l;
   for (int64_t r : vec)
     l.push_back(r == coeff1 || r == coeffSum ? 1 : 0);
-  std::string bitwise1 = getNegatedBitwiseForVector(l);
+  Tokens bitwise1 = getNegatedBitwiseForVector(l);
 
   int64_t coeff2 = b;
   for (size_t i = 0; i < vec.size(); ++i)
@@ -546,26 +631,29 @@ void LinearSimplifier::tryFindTwoNegatedExpressions() {
   std::vector<int64_t> vec2;
   for (int64_t r : vec)
     vec2.push_back(r == coeff2 ? 1 : 0);
-  std::string bitwise2 = getNegatedBitwiseForVector(vec2);
+  Tokens bitwise2 = getNegatedBitwiseForVector(vec2);
 
-  std::string e = compose({bitwise1, bitwise2}, {-coeff1, -coeff2});
+  Tokens e = compose({bitwise1, bitwise2}, {-coeff1, -coeff2});
   checkSolutionComplexity(e, 2);
 }
 
-std::string LinearSimplifier::addConstant(const std::string &expr, int64_t constant) {
+Tokens LinearSimplifier::addConstant(const Tokens &expr, int64_t constant) {
   if (constant == 0)
     return expr;
 
-  std::string e = expr;
-  if (isBitwiseWithBinop(e))
-    e = "(" + e + ")";
-
+  Tokens e;
+  bool wrap = isBitwiseWithBinop(expr);
   int64_t c = prepareConstant(constant);
-  std::string prefix = std::to_string(c);
-  if (!e.empty() && e[0] != '-')
-    prefix += "+";
+  appendNumber(e, c);
+  if (!expr.empty() && (wrap || tokensFront(expr) != '-'))
+    e.push_back(Token::mkOp('+'));
+  if (wrap)
+    e.push_back(Token::mkOp('('));
+  append(e, expr);
+  if (wrap)
+    e.push_back(Token::mkOp(')'));
 
-  return prefix + e;
+  return e;
 }
 
 void LinearSimplifier::tryRefineSingleTerm(const std::vector<int64_t> &resultSet) {
@@ -574,9 +662,8 @@ void LinearSimplifier::tryRefineSingleTerm(const std::vector<int64_t> &resultSet
     return;
 
   if (resultVector[0] == 0) {
-    std::string e = expressionForEachUniqueValue(resultSet);
-    if (!e.empty() && e[0] == '(' && e.back() == ')')
-      e = e.substr(1, e.size() - 2);
+    Tokens e = expressionForEachUniqueValue(resultSet);
+    stripOuterParentheses(e);
     checkSolutionComplexity(e, 1);
   }
 
@@ -605,7 +692,7 @@ void LinearSimplifier::tryRefineTwoTermsFirstNonZero(
 
   if (l == 2) {
     int64_t constant = reduceByConstant();
-    std::string e = expressionForEachUniqueValue(
+    Tokens e = expressionForEachUniqueValue(
         std::vector<int64_t>(resultVector.begin(), resultVector.end()));
     e = addConstant(e, constant);
     checkSolutionComplexity(e, 2);
@@ -664,7 +751,7 @@ void LinearSimplifier::tryRefine() {
   if (checkTermCount(c))
     return;
 
-  std::string simpler = expressionForEachUniqueValue(uniqueValues);
+  Tokens simpler = expressionForEachUniqueValue(uniqueValues);
   simpler = addConstant(simpler, constant);
   checkSolutionComplexity(simpler, c);
 }
@@ -672,7 +759,8 @@ void LinearSimplifier::tryRefine() {
 void LinearSimplifier::simplifyOneValue(const std::vector<int64_t> &resultSet) {
   std::set<int64_t> s(resultSet.begin(), resultSet.end());
   int64_t coefficient = *s.begin();
-  std::string e = std::to_string(prepareConstant(coefficient));
+  Tokens e;
+  appendNumber(e, prepareConstant(coefficient));
   checkSolutionComplexity(e, 1);
 }
 
@@ -699,21 +787,23 @@ std::vector<std::vector<int>> LinearSimplifier::getVariableCombinations() const 
   return comb;
 }
 
-std::string LinearSimplifier::conjunction(int64_t coeff, const std::vector<int> &vars,
-                                          bool first) {
+Tokens LinearSimplifier::conjunction(int64_t coeff, const std::vector<int> &vars,
+                                     bool first) {
   if (coeff == 0)
-    return "";
+    return {};
 
-  std::string conj;
+  Tokens conj;
   if (vars.size() > 1)
-    conj += "(";
+    conj.push_back(Token::mkOp('('));
 
-  for (int v : vars)
-    conj += variables[v] + "&";
+  for (size_t i = 0; i < vars.size(); ++i) {
+    if (i > 0)
+      conj.push_back(Token::mkOp('&'));
+    conj.push_back(Token::mkVar(variables[vars[i]]));
+  }
 
-  conj = conj.substr(0, conj.size() - 1);
   if (vars.size() > 1)
-    conj += ")";
+    conj.push_back(Token::mkOp(')'));
   return term(conj, coeff, first);
 }
 
@@ -746,7 +836,7 @@ void LinearSimplifier::subtractCoefficient(int64_t coeff, int firstStart,
 
 void LinearSimplifier::simplifyGeneric() {
   int l = static_cast<int>(resultVector.size());
-  std::string expr;
+  Tokens expr;
   int termCount = 0;
 
   int64_t constant = prepareConstant(resultVector[0]);
@@ -755,7 +845,7 @@ void LinearSimplifier::simplifyGeneric() {
 
   bool first = true;
   if (constant != 0) {
-    expr += std::to_string(constant);
+    appendNumber(expr, constant);
     termCount += 1;
     first = false;
   }
@@ -771,15 +861,15 @@ void LinearSimplifier::simplifyGeneric() {
       continue;
 
     subtractCoefficient(coeff, index, comb);
-    expr += conjunction(coeff, comb, first);
+    append(expr, conjunction(coeff, comb, first));
     termCount += 1;
     first = false;
   }
 
   if (expr.empty())
-    expr = "0";
-  else if (expr[0] == '(' && expr.back() == ')' && termCount == 1)
-    expr = expr.substr(1, expr.size() - 2);
+    expr.push_back(Token::mkNum(0));
+  else if (termCount == 1)
+    stripOuterParentheses(expr);
 
   checkSolutionComplexity(expr, termCount);
   lincombTerms = termCount;
@@ -787,7 +877,7 @@ void LinearSimplifier::simplifyGeneric() {
 
 bool LinearSimplifier::trySimplifyFewerVariables() {
   std::vector<std::string> occuring;
-  auto t = parse(res, bitCount, modRed, false, false);
+  auto t = parseTokens(res, bitCount, modRed);
   if (t == nullptr)
     return false;
   t->collectAndEnumerateVariables(occuring);
@@ -799,20 +889,22 @@ bool LinearSimplifier::trySimplifyFewerVariables() {
   std::vector<std::string> tmpVars;
   for (int i = 0; i < vnumber; ++i)
     tmpVars.push_back(getTmpVname(i));
-  std::string expr = t->toString(false, -1, &tmpVars);
 
-  LinearSimplifier innerSimplifier(bitCount, expr, modRed, refine, verifBitCount, metric);
-  expr = innerSimplifier.simplifyImpl(false);
+  // The tree with the temporary names, as parsed from its text.
+  LinearSimplifier innerSimplifier(bitCount, reparse(*t, bitCount, modRed, &tmpVars),
+                                   modRed, refine, verifBitCount, metric);
+  Tokens inner = innerSimplifier.simplifyImpl(false);
 
-  t = parse(expr, bitCount, modRed, false, false);
+  t = parseTokens(inner, bitCount, modRed);
   t->enumerateVariables(tmpVars);
-  expr = t->toString(false, -1, &occuring);
+  Tokens expr;
+  treeTokens(*t, expr, &occuring);
 
   checkSolutionComplexity(expr);
   return true;
 }
 
-std::string LinearSimplifier::simplifyImpl(bool useZ3, bool alreadySplit) {
+Tokens LinearSimplifier::simplifyImpl(bool useZ3, bool alreadySplit) {
   if (vnumber > 3) {
     if (alreadySplit) {
       std::set<int64_t> resultSet(resultVector.begin(), resultVector.end());
@@ -848,56 +940,67 @@ bool LinearSimplifier::isInputLinear() {
   return tree->isLinear();
 }
 
-bool LinearSimplifier::checkVerify(const std::string &simpl) {
+bool LinearSimplifier::checkVerify(const Tokens &simpl) {
   if (verifBitCount == -1)
     return true;
   return isInputLinear();
 }
 
-std::string LinearSimplifier::simplify(bool useZ3) {
+bool LinearSimplifier::simplifyTokens(bool useZ3, Tokens &out) {
   res.clear();
   complVec.clear();
 
-  std::string simpl = simplifyImpl(useZ3);
-  return checkVerify(simpl) ? simpl : "";
+  Tokens simpl = simplifyImpl(useZ3);
+  if (!checkVerify(simpl)) {
+    out.clear();
+    return false;
+  }
+  out = std::move(simpl);
+  return true;
+}
+
+std::string LinearSimplifier::simplify(bool useZ3) {
+  Tokens out;
+  return simplifyTokens(useZ3, out) ? renderTokens(out) : "";
 }
 
 // ---- helpers used by trySplit / simplifyPartsAndCompose ----
 
-std::vector<std::string> LinearSimplifier::splitIntoTerms(const std::string &expr) const {
-  std::vector<std::string> l;
-  std::string cur;
-  for (char ch : expr) {
-    if (ch == '+' || ch == '-') {
+std::vector<Tokens> LinearSimplifier::splitIntoTerms(const Tokens &expr) const {
+  // (res here is a candidate built from tokens, never raw text.)
+  std::vector<Tokens> l;
+  Tokens cur;
+  for (const Token &t : expr) {
+    if (isOpToken(t, '+') || isOpToken(t, '-')) {
       if (!cur.empty()) {
         l.push_back(cur);
         cur.clear();
       }
-      l.push_back(std::string(1, ch));
+      l.push_back(Tokens{t});
     } else {
-      cur += ch;
+      cur.push_back(t);
     }
   }
   if (!cur.empty())
     l.push_back(cur);
 
-  if (!l.empty() && l[0] == "+")
+  if (!l.empty() && isSign(l[0], '+'))
     l.erase(l.begin());
-  if (l.empty() || l[0] != "-")
-    l.insert(l.begin(), "+");
+  if (l.empty() || !isSign(l[0], '-'))
+    l.insert(l.begin(), Tokens{Token::mkOp('+')});
 
   return l;
 }
 
 std::vector<std::set<std::string>> LinearSimplifier::findVariablesInTerms(
-    const std::vector<std::string> &l) const {
+    const std::vector<Tokens> &l) const {
   std::vector<std::set<std::string>> v;
   for (const auto &e : l) {
     v.push_back({});
-    if (e == "+" || e == "-")
+    if (isSign(e, '+') || isSign(e, '-'))
       continue;
 
-    auto node = parse(e, bitCount, modRed, false, false);
+    auto node = parseTokens(e, bitCount, modRed);
     if (node != nullptr) {
       std::vector<std::string> vars;
       node->collectAndEnumerateVariables(vars);
@@ -909,7 +1012,7 @@ std::vector<std::set<std::string>> LinearSimplifier::findVariablesInTerms(
 
 std::tuple<int, std::vector<int>, std::vector<int>, std::vector<int>, std::vector<int>>
 LinearSimplifier::partitionTermsWrtVariableCount(
-    const std::vector<std::string> &l,
+    const std::vector<Tokens> &l,
     const std::vector<std::set<std::string>> &v) const {
   int constIdx = -1;
   std::vector<int> l1, l2, l3, lrem;
@@ -917,7 +1020,7 @@ LinearSimplifier::partitionTermsWrtVariableCount(
   for (size_t i = 0; i < v.size(); ++i) {
     int lv = static_cast<int>(v[i].size());
     if (lv == 0) {
-      if (l[i] != "+" && l[i] != "-")
+      if (!isSign(l[i], '+') && !isSign(l[i], '-'))
         constIdx = static_cast<int>(i);
       continue;
     } else if (lv == 1) {
@@ -1068,44 +1171,64 @@ std::vector<std::vector<int>> LinearSimplifier::partition(
   return partitionT;
 }
 
-std::string LinearSimplifier::composeTerms(const std::vector<std::string> &l,
-                                          const std::vector<int> &indices,
-                                          bool leadingSign) const {
-  std::string e;
-  for (int i : indices)
-    e += l[i - 1] + l[i];
+Tokens LinearSimplifier::composeTerms(const std::vector<Tokens> &l,
+                                     const std::vector<int> &indices,
+                                     bool leadingSign) const {
+  Tokens e;
+  for (int i : indices) {
+    append(e, l[i - 1]);
+    append(e, l[i]);
+  }
 
-  return (leadingSign || !e.empty() && e[0] == '-') ? e : e.substr(1);
+  // (e starts with a sign token: dropping it is e.substr(1).)
+  if (!leadingSign && !(!e.empty() && tokensFront(e) == '-'))
+    e.erase(e.begin());
+  return e;
 }
 
-bool LinearSimplifier::isBitwiseWithBinop(const std::string &expr) const {
+bool LinearSimplifier::isBitwiseWithBinop(const Tokens &expr) const {
   bool hasArith = false, hasBitw = false;
-  for (char ch : expr) {
+  forEachOpChar(expr, [&](char ch) {
     if (ch == '+' || ch == '*' || ch == '-')
       hasArith = true;
     if (ch == '&' || ch == '|' || ch == '^')
       hasBitw = true;
-  }
+  });
   return !hasArith && hasBitw;
 }
 
-std::string LinearSimplifier::simplifyPartsAndCompose(
-    const std::vector<std::string> &l, const std::vector<std::vector<int>> &partition,
+namespace {
+// simpl += (simpl empty or s starts with '-' ? "" : "+") + s, with s in
+// parentheses when it is bitwise with a binary operator.
+void appendPart(Tokens &simpl, const Tokens &s, bool wrap) {
+  if (!simpl.empty() && (wrap || tokensFront(s) != '-'))
+    simpl.push_back(Token::mkOp('+'));
+  if (wrap)
+    simpl.push_back(Token::mkOp('('));
+  append(simpl, s);
+  if (wrap)
+    simpl.push_back(Token::mkOp(')'));
+}
+} // namespace
+
+Tokens LinearSimplifier::simplifyPartsAndCompose(
+    const std::vector<Tokens> &l, const std::vector<std::vector<int>> &partition,
     int constIdx, const std::vector<int> &lrem) {
-  std::string simpl;
+  Tokens simpl;
 
   for (const auto &part : partition) {
-    std::string e = composeTerms(l, part, false);
+    Tokens e = composeTerms(l, part, false);
 
     LinearSimplifier innerSimplifier(bitCount, e, modRed, refine, verifBitCount, metric);
-    std::string s = innerSimplifier.simplifyImpl(false, true);
+    Tokens s = innerSimplifier.simplifyImpl(false, true);
 
     if (constIdx != -1) {
-      e += l[constIdx - 1] + l[constIdx];
+      append(e, l[constIdx - 1]);
+      append(e, l[constIdx]);
 
       LinearSimplifier innerSimplifier2(bitCount, e, modRed, refine, verifBitCount,
                                         metric);
-      std::string s2 = innerSimplifier2.simplifyImpl(false, true);
+      Tokens s2 = innerSimplifier2.simplifyImpl(false, true);
 
       if (countTerms(s) == countTerms(s2)) {
         s = s2;
@@ -1113,45 +1236,40 @@ std::string LinearSimplifier::simplifyPartsAndCompose(
       }
     }
 
-    if (s.empty() || s == "0")
+    if (s.empty() || isZeroText(s))
       continue;
 
-    if (isBitwiseWithBinop(s))
-      s = "(" + s + ")";
-
-    if (!simpl.empty() && s[0] != '-')
-      simpl += "+";
-
-    simpl += s;
+    appendPart(simpl, s, isBitwiseWithBinop(s));
   }
 
   if (lrem.empty()) {
-    if (constIdx != -1)
-      simpl += l[constIdx - 1] + l[constIdx];
+    if (constIdx != -1) {
+      append(simpl, l[constIdx - 1]);
+      append(simpl, l[constIdx]);
+    }
 
-    return simpl.empty() ? "0" : simpl;
+    if (simpl.empty())
+      simpl.push_back(Token::mkNum(0));
+    return simpl;
   }
 
-  std::string e = composeTerms(l, lrem, false);
-  if (constIdx != -1)
-    e += l[constIdx - 1] + l[constIdx];
+  Tokens e = composeTerms(l, lrem, false);
+  if (constIdx != -1) {
+    append(e, l[constIdx - 1]);
+    append(e, l[constIdx]);
+  }
 
   if (!e.empty()) {
     LinearSimplifier innerSimplifier(bitCount, e, modRed, refine, verifBitCount, metric);
-    std::string s = innerSimplifier.simplifyImpl(false, true);
+    Tokens s = innerSimplifier.simplifyImpl(false, true);
 
-    if (!s.empty() && s != "0") {
-      if (isBitwiseWithBinop(s))
-        s = "(" + s + ")";
-
-      if (!simpl.empty() && s[0] != '-')
-        simpl += "+";
-
-      simpl += s;
-    }
+    if (!s.empty() && !isZeroText(s))
+      appendPart(simpl, s, isBitwiseWithBinop(s));
   }
 
-  return simpl.empty() ? "0" : simpl;
+  if (simpl.empty())
+    simpl.push_back(Token::mkNum(0));
+  return simpl;
 }
 
 void LinearSimplifier::trySplit() {
@@ -1166,7 +1284,7 @@ void LinearSimplifier::trySplit() {
 
   auto partitionRes = partition(v, l1, l2, l3, lrem);
 
-  std::string e = simplifyPartsAndCompose(l, partitionRes, constIdx, lrem);
+  Tokens e = simplifyPartsAndCompose(l, partitionRes, constIdx, lrem);
   checkSolutionComplexity(e);
 }
 

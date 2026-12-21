@@ -23,6 +23,41 @@ std::string Bitwise::opToString() const {
   return "|";
 }
 
+void Bitwise::toTokens(const std::vector<std::string> &variables, Tokens &out,
+                       bool withParentheses) const {
+  if (type == BitwiseType::TRUE) {
+    out.push_back(Token::mkNum(negated ? 0 : 1));
+    return;
+  }
+
+  if (type == BitwiseType::VARIABLE) {
+    if (negated)
+      out.push_back(Token::mkOp('~'));
+    if (variables.empty()) {
+      // "x<i>" (only without names; one name token as the text reads).
+      out.push_back(Token::mkVar("x" + std::to_string(vidx)));
+      return;
+    }
+    out.push_back(Token::mkVar(variables[vidx]));
+    return;
+  }
+
+  withParentheses = withParentheses || negated;
+
+  if (negated)
+    out.push_back(Token::mkOp('~'));
+  if (withParentheses)
+    out.push_back(Token::mkOp('('));
+  char op = opToString()[0];
+  children[0]->toTokens(variables, out, true);
+  for (size_t i = 1; i < children.size(); ++i) {
+    out.push_back(Token::mkOp(op));
+    children[i]->toTokens(variables, out, true);
+  }
+  if (withParentheses)
+    out.push_back(Token::mkOp(')'));
+}
+
 std::string Bitwise::toString(const std::vector<std::string> &variables,
                               bool withParentheses) const {
   if (type == BitwiseType::TRUE)

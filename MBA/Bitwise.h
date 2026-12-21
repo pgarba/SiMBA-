@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "TreeText.h"
+
 namespace LSiMBA {
 namespace MBA {
 
@@ -30,6 +32,9 @@ class Bitwise {
 
   std::string toString(const std::vector<std::string> &variables = {},
                       bool withParentheses = false) const;
+  // The tokens of toString(variables, withParentheses), appended to out.
+  void toTokens(const std::vector<std::string> &variables, Tokens &out,
+                bool withParentheses = false) const;
 
   bool equals(const Bitwise &other, bool negated = false) const;
 

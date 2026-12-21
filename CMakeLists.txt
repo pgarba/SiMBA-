@@ -178,7 +178,7 @@ set(MBA_SOURCES
     "MBA/Implicant.cpp" "MBA/Dnf.cpp" "MBA/BitwiseFactory.cpp"
     "MBA/LinearSimplifier.cpp" "MBA/GeneralSimplifier.cpp" "MBA/Verify.cpp"
     "MBA/MultibitSimplifier.cpp" "MBA/MultibitRefiner.cpp"
-    "MBA/ConstantSubstituter.cpp"
+    "MBA/ConstantSubstituter.cpp" "MBA/TreeText.cpp"
     "MBA/SemiLinearProver.cpp" "MBA/SemiLinearProver.h")
 
 # SiMBACore: the simplifiers without the LLVM-IR front end (LLVMParser,
@@ -216,6 +216,26 @@ add_executable(simba_core_parallel_test "tests/core_parallel_test.cpp")
 find_package(Threads REQUIRED)
 target_link_libraries(simba_core_parallel_test SiMBACore Threads::Threads)
 add_test(NAME SiMBACore_Parallel COMMAND simba_core_parallel_test)
+add_executable(simba_eval_test "tests/eval_test.cpp")
+target_link_libraries(simba_eval_test SiMBACore)
+add_test(NAME SiMBACore_Eval COMMAND simba_eval_test)
+add_executable(simba_treetext_test "tests/treetext_test.cpp")
+target_link_libraries(simba_treetext_test SiMBACore)
+add_test(NAME SiMBACore_TreeText COMMAND simba_treetext_test)
+add_executable(simba_route_tree_test "tests/route_tree_test.cpp")
+target_link_libraries(simba_route_tree_test SiMBACore)
+target_compile_definitions(simba_route_tree_test PRIVATE SIMBA_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+add_test(NAME SiMBACore_RouteTree COMMAND simba_route_tree_test)
+add_executable(simba_linear_tokens_test "tests/linear_tokens_test.cpp")
+target_link_libraries(simba_linear_tokens_test SiMBACore)
+add_test(NAME SiMBACore_LinearTokens COMMAND simba_linear_tokens_test)
+add_executable(simba_general_tokens_test "tests/general_tokens_test.cpp")
+target_link_libraries(simba_general_tokens_test SiMBACore)
+add_test(NAME SiMBACore_GeneralTokens COMMAND simba_general_tokens_test)
+
+add_executable(simba_prove_tree_test "tests/prove_tree_test.cpp")
+target_link_libraries(simba_prove_tree_test SiMBACore)
+add_test(NAME SiMBACore_ProveTree COMMAND simba_prove_tree_test)
 
 if(SIMBA_CORE_ONLY)
     return()

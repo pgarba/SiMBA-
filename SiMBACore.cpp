@@ -268,13 +268,16 @@ static Result simplifyRoute(const Expr &e, const Options &options) {
     r.status = Status::Unsupported;
     return r;
   }
-  std::string in = e.str();
-  std::string out;
+  // The tree goes through the router and the simplifiers as it is (they
+  // copy what they change); the result is the tree the text result would
+  // parse to.
+  const std::shared_ptr<Node> &in = e.raw();
+  std::shared_ptr<Node> out;
   Silence quiet(options.quiet);
   RouteScope scope(options.route);
-  LSiMBA::RouteResult route = LSiMBA::RouteSimplify(
+  LSiMBA::RouteResult route = LSiMBA::RouteSimplifyTree(
       in, out, int(width), options.prove, /*fastCheck=*/true, options.parallel,
-      /*checkLinear=*/true, /*autoFallback=*/false);
+      /*autoFallback=*/false);
 
   switch (route) {
   case LSiMBA::RouteResult::SKIPPED:
@@ -293,14 +296,12 @@ static Result simplifyRoute(const Expr &e, const Options &options) {
     // Linear MBA: the truth-table method is exact once the input is checked
     // to be linear.
     LSiMBA::MBAChecker checker;
-    if (!checker.check_expression(in)) {
+    if (!checker.check_tree(*in)) {
       r.status = Status::NotSimplified;
       return r;
     }
-    if (!LSiMBA::Simplifier::simplify_linear_mba(
-            in, out, int(width), options.prove, /*checkLinear=*/false,
-            /*fastCheck=*/true, options.parallel) ||
-        out.empty()) {
+    LSiMBA::Simplifier simplifier(int(width), options.parallel, in);
+    if (!simplifier.simplify(out, options.prove, /*fastCheck=*/true) || !out) {
       r.status = Status::NotSimplified;
       return r;
     }
@@ -309,14 +310,13 @@ static Result simplifyRoute(const Expr &e, const Options &options) {
   }
   }
 
-  std::shared_ptr<Node> tree = LSiMBA::MBA::parse(out, int(width));
-  if (!tree) {
+  if (!out) {
     r.status = Status::Invalid;
     r.guarantee = Guarantee::None;
     return r;
   }
   r.status = Status::Simplified;
-  r.expr = Expr::fromRaw(tree);
+  r.expr = Expr::fromRaw(out);
   return r;
 }
 

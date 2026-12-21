@@ -1,6 +1,7 @@
 // MSiMBA — Multi-bit (semi-linear) MBA simplifier.
 // Port of external/MSiMBA/Mba.Common/MSiMBA/MultibitSiMBA.cs.
 #include "MultibitSimplifier.h"
+#include "TreeText.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -148,14 +149,36 @@ bool MultibitSimplifier::isSemiLinear(const std::string &expr) {
   return isSemiLinearAST(ast);
 }
 
+bool MultibitSimplifier::isSemiLinear(const Node &expr) {
+  auto ast = reparse(expr, 64, false);
+  if (!ast)
+    return false;
+  return isSemiLinearAST(ast);
+}
+
+std::shared_ptr<Node> MultibitSimplifier::simplify(const std::shared_ptr<Node> &expr,
+                                                   int bitCount, bool modRed) {
+  Tokens exprToks, out;
+  treeTokens(*expr, exprToks);
+  auto fresh = [&] { return reparse(*expr, bitCount, modRed); };
+  auto reduced = [&] { return reparse(*expr, bitCount, true); };
+  if (!simplifyImpl(fresh(), fresh, reduced, exprToks, bitCount, modRed, out))
+    return nullptr;
+  return parseTokens(out, bitCount, true);
+}
+
 // ================================================================ constructor
 
 MultibitSimplifier::MultibitSimplifier(const std::string &expr, int bitCount,
                                        bool modRed)
+    : MultibitSimplifier(parse(expr, bitCount, modRed, false, false), bitCount,
+                         modRed) {}
+
+MultibitSimplifier::MultibitSimplifier(std::shared_ptr<Node> parsed, int bitCount,
+                                       bool modRed)
     : bitCount(bitCount), modRed(modRed),
       moduloMask(bitCount >= 64 ? ~0ull : ((1ull << bitCount) - 1)),
-      ast(nullptr), variables(), varCount(0), numCombinations(0) {
-  ast = parse(expr, bitCount, modRed, false, false);
+      ast(std::move(parsed)), variables(), varCount(0), numCombinations(0) {
   if (!ast)
     return;
 
@@ -449,12 +472,12 @@ MultibitSimplifier::term(const std::shared_ptr<Node> &conj, uint64_t coeff,
 
 // ================================================================ simplify generic
 
-std::string MultibitSimplifier::simplifyGeneric() {
+Tokens MultibitSimplifier::simplifyGeneric() {
   // Phase-1: if the earlier (isLinearResultVector) stage already spent the
   // budget, do not start this reconstruction either.
   if (overBudget()) {
     budgetExceeded = true;
-    return "";
+    return {};
   }
   // Subtract the constant offset from each row (shifted by bit index).
   uint64_t constant = resultVector[0];
@@ -753,7 +776,7 @@ std::string MultibitSimplifier::simplifyGeneric() {
   }
 
   if (terms.empty())
-    return "0";
+    return Tokens{Token::mkNum(0)};
 
   // Sort terms: variables alphabetically, then products, constants stay
   // in their inserted position (first or last).
@@ -799,7 +822,9 @@ std::string MultibitSimplifier::simplifyGeneric() {
     result = addNode;
   }
 
-  return result->toString();
+  Tokens out;
+  treeTokens(*result, out);
+  return out;
 }
 
 // ================================================================ constant substitution
@@ -870,13 +895,13 @@ std::shared_ptr<Node> MultibitSimplifier::rewriteXorToAnd(
   return node;
 }
 
-std::string MultibitSimplifier::simplifyViaConstantSubstitution(
+Tokens MultibitSimplifier::simplifyViaConstantSubstitution(
     const std::shared_ptr<Node> &ast) const {
   // If the solution contains XOR, skip the 1-bit shortcut.
   // The 1-bit SiMBA cannot handle XOR of variables (created by substituting
   // constants in XOR terms).
   if (containsXor(ast))
-    return "";
+    return {};
 
   // Collect existing variable names.
   std::unordered_set<std::string> existingVars;
@@ -893,23 +918,21 @@ std::string MultibitSimplifier::simplifyViaConstantSubstitution(
   auto [substituted, substMapping] =
       ConstantSubstituter::apply(ast, existingVars);
   if (!substituted || substMapping.empty())
-    return ""; // No constants to substitute.
+    return {}; // No constants to substitute.
 
-  // Convert the substituted AST to a string.
-  std::string substExpr = substituted->toString();
+  // Run the 1-bit SiMBA solver on the substituted expression (as parsed from
+  // its text).
+  Tokens simplifiedToks;
+  LinearSimplifier linear(bitCount, reparse(*substituted, bitCount, modRed), modRed,
+                          true, -1, Metric::ALTERNATION);
+  if (!linear.valid || !linear.simplifyTokens(false, simplifiedToks) ||
+      simplifiedToks.empty())
+    return {};
 
-  // Run the 1-bit SiMBA solver on the substituted expression.
-  std::string simplifiedStr = simplifyLinearMba(substExpr, bitCount, false, false,
-                                                 modRed, true, -1,
-                                                 Metric::ALTERNATION);
-  if (simplifiedStr.empty())
-    return "";
-
-  // Parse the simplified expression back to an AST.
-  Parser parser(simplifiedStr, bitCount, modRed);
-  auto simplified = parser.parseExpression();
+  // Its tree.
+  auto simplified = parseTokens(simplifiedToks, bitCount, modRed);
   if (!simplified)
-    return simplifiedStr; // Return the string if parsing fails.
+    return simplifiedToks; // Return the expression if parsing fails.
 
   // Guard: every variable left in the simplified AST must be either an
   // original variable or one of the temporary names (to be back-substituted).
@@ -930,14 +953,16 @@ std::string MultibitSimplifier::simplifyViaConstantSubstitution(
         return true;
       };
   if (!checkVars(simplified))
-    return "";
+    return {};
 
   // Back-substitute the constants.
   auto result = ConstantSubstituter::applyBackSubstitution(simplified, substMapping);
   if (!result)
-    return simplifiedStr;
+    return simplifiedToks;
 
-  return result->toString();
+  Tokens out;
+  treeTokens(*result, out);
+  return out;
 }
 
 // ================================================================ normalization
@@ -994,11 +1019,40 @@ std::shared_ptr<Node> MultibitSimplifier::normalizeNegatedSum(
 
 // ================================================================ main entry
 
+
 std::string MultibitSimplifier::simplify(const std::string &expr, int bitCount,
                                          bool modRed) {
-  MultibitSimplifier solver(expr, bitCount, modRed);
-  if (!solver.ast)
+  Tokens exprToks, out;
+  if (!lexTokens(expr, exprToks)) {
+    exprToks.clear();
+    Token raw = Token::mkVar(expr);
+    raw.kind = Token::Raw;
+    exprToks.push_back(raw);
+  }
+  auto fresh = [&] { return parse(expr, bitCount, modRed, false, false); };
+  auto reduced = [&] { return parse(expr, bitCount, true, false, false); };
+  if (!simplifyImpl(fresh(), fresh, reduced, exprToks, bitCount, modRed, out))
     return "";
+  return renderTokens(out);
+}
+
+bool MultibitSimplifier::simplifyImpl(
+    std::shared_ptr<Node> parsed, const std::function<std::shared_ptr<Node>()> &fresh,
+    const std::function<std::shared_ptr<Node>()> &reduced, const Tokens &exprToks,
+    int bitCount, bool modRed, Tokens &out) {
+  out.clear();
+  // fastCheckEquivalent(expr, result): the input parsed once.
+  std::shared_ptr<Node> input;
+  auto equivalent = [&](const Tokens &result) {
+    if (!input)
+      input = reduced();
+    return fastCheckEquivalentParsed(input, parseTokens(result, bitCount, true),
+                                     bitCount, 100);
+  };
+
+  MultibitSimplifier solver(std::move(parsed), bitCount, modRed);
+  if (!solver.ast)
+    return false;
   // Pure-constant expressions (varCount == 0) reduce by evaluation: the
   // simplified form is the constant itself. Previously this bailed out
   // ("unsolved"), which surfaced as canonical-test failures on ground truths
@@ -1007,10 +1061,17 @@ std::string MultibitSimplifier::simplify(const std::string &expr, int bitCount,
     uint64_t mask = solver.bitCount >= 64 ? ~0ull
                                           : ((1ull << solver.bitCount) - 1);
     uint64_t value = mask & solver.ast->eval(std::vector<uint64_t>());
-    return std::to_string(static_cast<int64_t>(value));
+    int64_t v = static_cast<int64_t>(value);
+    if (v < 0) {
+      out.push_back(Token::mkOp('-'));
+      out.push_back(Token::mkNum(0 - value));
+    } else {
+      out.push_back(Token::mkNum(value));
+    }
+    return true;
   }
   if (solver.varCount > 15)
-    return "";
+    return false;
 
   // Phase-1: arm the multi-bit budget (caps the dead end on mixed-product
   // expressions that pass the loose isSemiLinear test).
@@ -1026,7 +1087,7 @@ std::string MultibitSimplifier::simplify(const std::string &expr, int bitCount,
                 std::chrono::steady_clock::now() - StatT0).count(),
             (int)solver.budgetExceeded);
   if (solver.budgetExceeded)
-    return "";
+    return false;
 
   // Check if the expression is actually linear (uniform result vector).
   // Only delegate to the 1-bit SiMBA path if the expression has no bitwise
@@ -1036,60 +1097,60 @@ std::string MultibitSimplifier::simplify(const std::string &expr, int bitCount,
   bool hasBitwise = solver.hasBitwiseOps();
   if (isLinear && !hasBitwise) {
     // Delegate to the 1-bit SiMBA path.
-    std::string result = simplifyLinearMba(expr, bitCount, false, false,
-                                            modRed, true, -1,
-                                            Metric::ALTERNATION);
-    if (!result.empty()) {
+    Tokens result;
+    LinearSimplifier linear(bitCount, fresh(), modRed, true, -1, Metric::ALTERNATION);
+    if (linear.valid && linear.simplifyTokens(false, result) && !result.empty()) {
       // Verification gate: fast-check the result against the input.
-      if (result != expr &&
-          !fastCheckEquivalent(expr, result, bitCount, 100, true))
-        return "";
-      return result;
+      if (!sameText(result, exprToks) && !equivalent(result))
+        return false;
+      out = std::move(result);
+      return true;
     }
-    return expr;
+    out = exprToks;
+    return true;
   }
 
   // Multi-bit path: find the initial linear combination.
   if (solver.budgetExceeded)
-    return "";
-  std::string result = solver.simplifyGeneric();
+    return false;
+  Tokens result = solver.simplifyGeneric();
 
   // Try the constant substitution + 1-bit SiMBA shortcut on the SOLUTION.
   // Parse the solution back to an AST, substitute constants, run 1-bit SiMBA,
   // then back-substitute.
   if (!result.empty()) {
-    Parser solParser(result, bitCount, modRed);
-    auto solAst = solParser.parseExpression();
+    auto solAst = parseTokens(result, bitCount, modRed);
     if (solAst) {
-      std::string csResult = solver.simplifyViaConstantSubstitution(solAst);
-      if (!csResult.empty() && csResult.size() < result.size())
+      Tokens csResult = solver.simplifyViaConstantSubstitution(solAst);
+      if (!csResult.empty() && tokensLength(csResult) < tokensLength(result))
         result = csResult;
     }
   }
 
   // Verification gate: fast-check the result against the input.
   // If the result is not equivalent, reject it.
-  if (!result.empty() && result != expr) {
-    if (!fastCheckEquivalent(expr, result, bitCount, 100, true))
-      return "";
+  if (!result.empty() && !sameText(result, exprToks)) {
+    if (!equivalent(result))
+      return false;
   }
 
   // Normalization: convert a + b*x (where a == -b) to b*~x.
   if (!result.empty()) {
-    Parser normParser(result, bitCount, modRed);
-    auto normAst = normParser.parseExpression();
+    auto normAst = parseTokens(result, bitCount, modRed);
     if (normAst) {
       uint64_t mask = (bitCount >= 64) ? ~0ULL : ((1ULL << bitCount) - 1);
       auto normalized = normalizeNegatedSum(normAst, mask);
       if (normalized != normAst) {
-        std::string normStr = normalized->toString();
-        if (fastCheckEquivalent(expr, normStr, bitCount, 100, true))
-          result = normStr;
+        Tokens normToks;
+        treeTokens(*normalized, normToks);
+        if (equivalent(normToks))
+          result = normToks;
       }
     }
   }
 
-  return result;
+  out = std::move(result);
+  return !out.empty();
 }
 
 } // namespace MBA

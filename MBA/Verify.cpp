@@ -1,5 +1,6 @@
 // GAMBA native C++ port — result verification (fast-check + Z3 proof).
 #include "Verify.h"
+#include "TreeText.h"
 
 #include <algorithm>
 #include <cctype>
@@ -82,20 +83,14 @@ std::string normalizeForNativeTokenizer(const std::string &expr) {
 
 } // namespace
 
-bool fastCheckEquivalent(const std::string &orig, const std::string &simp,
-                         int bitCount, int numSamples, bool quiet) {
-  auto a = parse(orig, bitCount, true, false, false);
-  if (a == nullptr) {
-    if (!quiet)
-      printf("[!] fast-check: could not parse '%s'\n", orig.c_str());
-    return false;
-  }
-  auto b = parse(simp, bitCount, true, false, false);
-  if (b == nullptr) {
-    if (!quiet)
-      printf("[!] fast-check: could not parse '%s'\n", simp.c_str());
-    return false;
-  }
+namespace {
+// fastCheckEquivalent on the parsed sides.
+// The texts are for the diagnostics; null: the printed trees.
+bool fastCheckParsed(const std::shared_ptr<Node> &a, const std::shared_ptr<Node> &b,
+                     int bitCount, int numSamples, bool quiet,
+                     const std::string *origText, const std::string *simpText) {
+  std::string orig = quiet ? "" : origText ? *origText : a->toString();
+  std::string simp = quiet ? "" : simpText ? *simpText : b->toString();
 
   std::vector<std::string> vars;
   enumerateUnion(a, b, vars);
@@ -124,6 +119,90 @@ bool fastCheckEquivalent(const std::string &orig, const std::string &simp,
     }
   }
   return true;
+}
+} // namespace
+
+bool fastCheckEquivalent(const std::string &orig, const std::string &simp,
+                         int bitCount, int numSamples, bool quiet) {
+  auto a = parse(orig, bitCount, true, false, false);
+  if (a == nullptr) {
+    if (!quiet)
+      printf("[!] fast-check: could not parse '%s'\n", orig.c_str());
+    return false;
+  }
+  auto b = parse(simp, bitCount, true, false, false);
+  if (b == nullptr) {
+    if (!quiet)
+      printf("[!] fast-check: could not parse '%s'\n", simp.c_str());
+    return false;
+  }
+  return fastCheckParsed(a, b, bitCount, numSamples, quiet, &orig, &simp);
+}
+
+bool fastCheckEquivalent(const Node &orig, const Node &simp, int bitCount,
+                         int numSamples, bool quiet) {
+  auto a = reparse(orig, bitCount, true);
+  auto b = a ? reparse(simp, bitCount, true) : nullptr;
+  if (a == nullptr || b == nullptr) {
+    if (!quiet)
+      printf("[!] fast-check: could not parse '%s'\n",
+             const_cast<Node &>(a ? simp : orig).toString().c_str());
+    return false;
+  }
+  return fastCheckParsed(a, b, bitCount, numSamples, quiet, nullptr, nullptr);
+}
+
+bool fastCheckEquivalentParsed(const std::shared_ptr<Node> &orig,
+                               const std::shared_ptr<Node> &simp, int bitCount,
+                               int numSamples) {
+  if (orig == nullptr || simp == nullptr)
+    return false;
+  return fastCheckParsed(orig, simp, bitCount, numSamples, true, nullptr, nullptr);
+}
+
+bool proveEquivalent(const Node &orig, const Node &simp, int bitCount) {
+#ifndef MBA_HAS_Z3
+  (void)orig;
+  (void)simp;
+  (void)bitCount;
+  return false; // Z3 backend not linked in this build
+#else
+  // As proveEquivalent on the texts, with the provers' terms built from the
+  // parsed trees.
+  auto a = reparse(orig, bitCount, true);
+  if (a == nullptr)
+    return false;
+  auto b = reparse(simp, bitCount, true);
+  if (b == nullptr)
+    return false;
+
+  std::vector<std::string> vars;
+  enumerateUnion(a, b, vars);
+
+  // The text way rewrites 0x / 0b numbers to decimal; printed trees have
+  // none, but a name may hold such a sequence: those take the text.
+  for (auto &v : vars)
+    if (normalizeForNativeTokenizer(v) != v)
+      return proveEquivalent(const_cast<Node &>(orig).toString(),
+                             const_cast<Node &>(simp).toString(), bitCount);
+
+  // 0) Semi-linear class check: see the text version.
+  bool inClass = isSemiLinearClass(*a, bitCount, vars) &&
+                 isSemiLinearClass(*b, bitCount, vars);
+  if (inClass) {
+    int r = proveSemiLinear(*a, *b, bitCount, vars);
+    if (r == 1)
+      return true;
+    if (r == 0)
+      return false;
+  }
+
+  // 1) QF_BV.
+  if (proveReplacement(*a, *b, bitCount, vars))
+    return true;
+  // 2) MSiMBA signature lifting (out-of-class path; ABSTAIN -> not proved).
+  return proveSemiLinear(*a, *b, bitCount, vars) == 1;
+#endif
 }
 
 bool proveEquivalent(const std::string &orig, const std::string &simp,

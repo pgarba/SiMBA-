@@ -15,11 +15,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "Node.h"
+#include "TreeText.h"
 #include "Parser.h"
 
 namespace LSiMBA {
@@ -34,6 +36,13 @@ public:
 
   // Check if an expression is semi-linear (has constants inside bitwise ops).
   static bool isSemiLinear(const std::string &expr);
+  // isSemiLinear(expr.toString()), from the tree.
+  static bool isSemiLinear(const Node &expr);
+
+  // simplify() for a tree: the result is the tree its text result parses to,
+  // parse(text, bitCount) (null for "").
+  static std::shared_ptr<Node> simplify(const std::shared_ptr<Node> &expr,
+                                        int bitCount, bool modRed = false);
 
   // Check if an expression is semi-linear by inspecting the AST.
   static bool isSemiLinearAST(const std::shared_ptr<Node> &ast);
@@ -52,6 +61,8 @@ private:
   std::vector<uint64_t> resultVector;
 
   MultibitSimplifier(const std::string &expr, int bitCount, bool modRed);
+  // From parse(expr, bitCount, modRed), which it takes over.
+  MultibitSimplifier(std::shared_ptr<Node> parsed, int bitCount, bool modRed);
 
   // Build the multi-bit signature vector.
   void buildResultVector();
@@ -73,11 +84,22 @@ private:
   static std::shared_ptr<Node> rewriteXorToAnd(const std::shared_ptr<Node> &node,
                                                 uint64_t moduloMask);
 
-  // Find an initial linear combination of conjunctions.
-  std::string simplifyGeneric();
+  // Find an initial linear combination of conjunctions (the tokens of its
+  // text; empty: none).
+  Tokens simplifyGeneric();
 
-  // Try the constant substitution + 1-bit SiMBA shortcut.
-  std::string simplifyViaConstantSubstitution(const std::shared_ptr<Node> &ast) const;
+  // Try the constant substitution + 1-bit SiMBA shortcut (empty: no result).
+  Tokens simplifyViaConstantSubstitution(const std::shared_ptr<Node> &ast) const;
+
+  // simplify() on the tokens of the input's text: `parsed` is
+  // parse(text, bitCount, modRed), `fresh` gives another one, `reduced` is
+  // parse(text, bitCount) (for the fast checks); the result's tokens in
+  // `out` (false: "").
+  static bool simplifyImpl(std::shared_ptr<Node> parsed,
+                           const std::function<std::shared_ptr<Node>()> &fresh,
+                           const std::function<std::shared_ptr<Node>()> &reduced,
+                           const Tokens &exprToks, int bitCount, bool modRed,
+                           Tokens &out);
 
   // Get group sizes for variable combinations.
   static std::vector<int> getGroupSizes(int varCount);

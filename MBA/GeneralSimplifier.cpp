@@ -171,6 +171,28 @@ std::string GeneralSimplifier::getBasisExpression(int idx) const {
   return res;
 }
 
+// The tokens of getBasisExpression(idx), appended to out.
+void GeneralSimplifier::appendBasisExpression(int idx, Tokens &out) const {
+  if (idx == 0) {
+    out.push_back(Token::mkNum(1));
+    return;
+  }
+  size_t start = out.size();
+  int n = 0;
+  for (int v = 0; v < vnumber; ++v) {
+    if ((idx & 1) == 1) {
+      if (n++ > 0)
+        out.push_back(Token::mkOp('&'));
+      out.push_back(Token::mkVar(variables[v]));
+    }
+    idx >>= 1;
+  }
+  if (n > 1) {
+    out.insert(out.begin() + start, Token::mkOp('('));
+    out.push_back(Token::mkOp(')'));
+  }
+}
+
 // Returns true iff the variables at the given indices are all true for the
 // given truth value.
 bool GeneralSimplifier::areVariablesTrue(int n, const std::vector<int> &variables) const {
@@ -332,28 +354,45 @@ bool GeneralSimplifier::trySimplifySumNonlinearPart(const std::shared_ptr<Node> 
 
   int baselen = 1 << vnumber;
 
-  std::string simpl = "";
+  // The sum of the products, as the tokens of its text.
+  Tokens simpl;
+  auto coefficient = [&](uint64_t r) {
+    if (r == 1)
+      return;
+    int64_t c = static_cast<int64_t>(r);
+    if (c < 0) {
+      simpl.push_back(Token::mkOp('-'));
+      simpl.push_back(Token::mkNum(0 - r));
+    } else {
+      simpl.push_back(Token::mkNum(r));
+    }
+    simpl.push_back(Token::mkOp('*'));
+  };
   int idx = 0;
   for (int b = 0; b < baselen; ++b) {
     if (res[idx] != 0) {
-      if (res[idx] != 1)
-        simpl += std::to_string(static_cast<int64_t>(res[idx])) + "*";
-      simpl += getBasisExpression(b) + "**2+";
+      coefficient(res[idx]);
+      appendBasisExpression(b, simpl);
+      simpl.push_back(Token::mkOp('P'));
+      simpl.push_back(Token::mkNum(2));
+      simpl.push_back(Token::mkOp('+'));
     }
     idx += 1;
 
     for (int a = b + 1; a < baselen; ++a) {
       if (res[idx] != 0) {
-        if (res[idx] != 1)
-          simpl += std::to_string(static_cast<int64_t>(res[idx])) + "*";
-        simpl += getBasisExpression(b) + "*" + getBasisExpression(a) + "+";
+        coefficient(res[idx]);
+        appendBasisExpression(b, simpl);
+        simpl.push_back(Token::mkOp('*'));
+        appendBasisExpression(a, simpl);
+        simpl.push_back(Token::mkOp('+'));
       }
       idx += 1;
     }
   }
 
   if (!simpl.empty())
-    simpl = simpl.substr(0, simpl.size() - 1);
+    simpl.pop_back();
 
   // Remove all but the first of the candidate children.
   std::vector<int> rest(indices.begin() + 1, indices.end());
@@ -362,7 +401,7 @@ bool GeneralSimplifier::trySimplifySumNonlinearPart(const std::shared_ptr<Node> 
     node->children.erase(node->children.begin() + i);
 
   if (!simpl.empty()) {
-    auto parsed = parse(simpl, bitCount, modRed, true, true);
+    auto parsed = parseTokens(simpl, bitCount, modRed);
     if (parsed != nullptr) {
       node->children[indices[0]] = parsed;
     } else {
@@ -430,13 +469,33 @@ std::vector<int> GeneralSimplifier::getIndicesOfSimpleNonlinearProductsInSum(
 // Simplify the linear part of the given nonlinear subexpression.
 bool GeneralSimplifier::simplifyNonlinearSubexpressionLinearPart(
     const std::shared_ptr<Node> &node) {
-  std::string subexpr = node->partToString(node->linearEnd);
-  std::string simpl = simplifyLinearMba(subexpr, bitCount, false, false, modRed);
+  // The linear part as partToString writes it: the first linearEnd children
+  // of a sum, product or bitwise chain; the other nodes print whole.
+  Tokens subexpr, simpl;
+  switch (node->type) {
+  case NodeType::SUM:
+  case NodeType::PRODUCT:
+  case NodeType::CONJUNCTION:
+  case NodeType::EXCL_DISJUNCTION:
+  case NodeType::INCL_DISJUNCTION: {
+    Node part(node->type, node->bitCount, node->modRed);
+    part.children.assign(node->children.begin(),
+                         node->children.begin() + node->linearEnd);
+    treeTokens(part, subexpr);
+    break;
+  }
+  default:
+    treeTokens(*node, subexpr);
+    break;
+  }
+  LinearSimplifier linear(bitCount, parseTokens(subexpr, bitCount, modRed), modRed);
+  if (!linear.valid || !linear.simplifyTokens(false, simpl))
+    return false; // "": no tree
 
-  if (simpl == subexpr)
+  if (sameText(simpl, subexpr))
     return false;
 
-  auto child = parse(simpl, bitCount, modRed, true, true);
+  auto child = parseTokens(simpl, bitCount, modRed);
   if (child == nullptr)
     return false;
 
@@ -449,7 +508,7 @@ bool GeneralSimplifier::simplifyNonlinearSubexpressionLinearPart(
       newChildren.push_back(c);
     node->children = std::move(newChildren);
     node->linearEnd = static_cast<int>(child->children.size());
-  } else if (simpl == "0") {
+  } else if (sameText(simpl, Tokens{Token::mkNum(0)})) {
     // assert: node.type != POWER
     if (node->type == NodeType::SUM || node->type == NodeType::INCL_DISJUNCTION ||
         node->type == NodeType::EXCL_DISJUNCTION) {
@@ -615,11 +674,13 @@ bool GeneralSimplifier::simplifyNonlinearSubexpression(const std::shared_ptr<Nod
 
 // Simplify the given linear subexpression.
 bool GeneralSimplifier::simplifyLinearSubexpression(const std::shared_ptr<Node> &node) {
-  std::string subexpr = node->toString();
-  if (perf.enabled)
-    perf.linearSubDupCalls += (linearSeen.count(subexpr) != 0) ? 1 : 0;
-  if (perf.enabled)
-    linearSeen.insert(subexpr);
+  Tokens subexpr;
+  treeTokens(*node, subexpr);
+  if (perf.enabled) {
+    std::string text = renderTokens(subexpr);
+    perf.linearSubDupCalls += (linearSeen.count(text) != 0) ? 1 : 0;
+    linearSeen.insert(text);
+  }
 
   // W1: memoize the string-level linear solver (90% of calls on this
   // dataset re-submit an already-seen subexpression). A cached value equal
@@ -630,9 +691,9 @@ bool GeneralSimplifier::simplifyLinearSubexpression(const std::shared_ptr<Node> 
     if (it != linearSimplifyMemo.end()) {
       if (perf.enabled)
         perf.linearCacheHits++;
-      if (it->second == subexpr)
+      if (sameText(it->second, subexpr))
         return false;
-      auto parsed = parse(it->second, bitCount, modRed, true, true);
+      auto parsed = parseTokens(it->second, bitCount, modRed);
       if (parsed != nullptr)
         node->copy(*parsed);
       return true;
@@ -642,7 +703,13 @@ bool GeneralSimplifier::simplifyLinearSubexpression(const std::shared_ptr<Node> 
   std::chrono::steady_clock::time_point ts;
   if (perf.enabled)
     ts = std::chrono::steady_clock::now();
-  std::string simpl = simplifyLinearMba(subexpr, bitCount, false, false, modRed);
+  // (An expression the linear simplifier cannot take gives no tokens: "".)
+  Tokens simpl;
+  {
+    LinearSimplifier linear(bitCount, parseTokens(subexpr, bitCount, modRed), modRed);
+    if (!linear.valid || !linear.simplifyTokens(false, simpl))
+      simpl.clear();
+  }
   if (linMemoEnabled)
     linearSimplifyMemo.emplace(subexpr, simpl);
   if (perf.enabled) {
@@ -650,12 +717,12 @@ bool GeneralSimplifier::simplifyLinearSubexpression(const std::shared_ptr<Node> 
         std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
     perf.linearSubCalls++;
   }
-  bool changed = simpl != subexpr;
+  bool changed = !sameText(simpl, subexpr);
 
   if (changed) {
     if (perf.enabled)
       ts = std::chrono::steady_clock::now();
-    auto parsed = parse(simpl, bitCount, modRed, true, true);
+    auto parsed = parseTokens(simpl, bitCount, modRed);
     if (parsed != nullptr)
       node->copy(*parsed);
     if (perf.enabled) {
@@ -982,25 +1049,69 @@ bool GeneralSimplifier::verifyUsingZ3(const std::string &orig, const std::string
   return proveEquivalent(orig, simpl, bitCount);
 }
 
+bool GeneralSimplifier::verifyUsingZ3(const Input &orig,
+                                      const std::shared_ptr<Node> &simpl) {
+  // The same as on the texts (proveEquivalent parses both sides).
+  if (orig.tree)
+    return proveEquivalent(*orig.tree, *simpl, bitCount);
+  return proveEquivalent(orig.text(), simpl->toString(), bitCount);
+}
+
 // Verify the given original expression against the simplified tree by
 // exhaustive evaluation.
 bool GeneralSimplifier::checkVerify(const std::string &orig,
                                     const std::shared_ptr<Node> &simplTree) {
+  return checkVerify(fromText(orig, bitCount), simplTree);
+}
+
+bool GeneralSimplifier::checkVerify(const Input &orig,
+                                    const std::shared_ptr<Node> &simplTree) {
   if (verifBitCount == -1)
     return true;
 
-  auto origTree = parse(orig, bitCount, modRed, false, false);
+  auto origTree = orig.parse(modRed);
   if (origTree == nullptr)
     return false;
 
   return simplTree->checkVerify(origTree, verifBitCount);
 }
 
+GeneralSimplifier::Input GeneralSimplifier::fromText(const std::string &expr,
+                                                     int bitCount) {
+  Input in;
+  if (!lexTokens(expr, in.tokens)) {
+    in.tokens.clear();
+    Token raw = Token::mkVar(expr);
+    raw.kind = Token::Raw;
+    in.tokens.push_back(raw);
+  }
+  in.parse = [expr, bitCount](bool reduce) {
+    return LSiMBA::MBA::parse(expr, bitCount, reduce, false, false);
+  };
+  in.text = [expr] { return expr; };
+  return in;
+}
+
+GeneralSimplifier::Input GeneralSimplifier::fromTree(const std::shared_ptr<Node> &expr,
+                                                     int bitCount) {
+  Input in;
+  treeTokens(*expr, in.tokens);
+  in.parse = [expr, bitCount](bool reduce) { return reparse(*expr, bitCount, reduce); };
+  in.text = [expr] { return expr->toString(); };
+  in.tree = expr;
+  return in;
+}
+
 // Phase 2: direct single-pass (CoBRA-style) simplification.
 std::string GeneralSimplifier::simplifyDirect(const std::string &expr) {
-  auto root = parse(expr, bitCount, modRed, true, true);
+  auto r = simplifyDirect(fromText(expr, bitCount));
+  return r ? r->toString() : "";
+}
+
+std::shared_ptr<Node> GeneralSimplifier::simplifyDirect(const Input &in) {
+  auto root = in.parse(modRed);
   if (root == nullptr)
-    return "";
+    return nullptr;
   // Phase 2: the direct transform only wins for high-varCount non-polynomial
   // MBAs, where the iterative substitution search thrashes over 2^vars subsets
   // for a small net gain (e.g. the 9-16 var obfuscatorx cases: direct gives a
@@ -1011,24 +1122,31 @@ std::string GeneralSimplifier::simplifyDirect(const std::string &expr) {
   std::vector<std::string> dvars;
   root->collectVariables(dvars);
   if (static_cast<int>(dvars.size()) < 6)
-    return "";
+    return nullptr;
   // One bottom-up linear (AND-basis) decomposition pass. noRefactor + noSubst
   // means the per-node fixed-point loop runs at most ~1-2 iterations (the
   // linear part, then the isLinear check) — a direct transform, not a search.
   simplifySubexpression(root, nullptr, /*noRefactor=*/true, /*noSubst=*/true);
   root->polish();
-  std::string simpl = root->toString();
-  if (simpl == expr)
-    return ""; // no change: not a useful direct result
+  Tokens simpl;
+  treeTokens(*root, simpl);
+  if (sameText(simpl, in.tokens))
+    return nullptr; // no change: not a useful direct result
   // Full-width verification gate (the direct path skips the per-node checks
   // the iterative path performs). Never return an unverified result.
-  if (!fastCheckEquivalent(expr, simpl, bitCount, 100, true))
-    return "";
-  return simpl;
+  if (!fastCheckEquivalentParsed(in.parse(true), parseTokens(simpl, bitCount, true),
+                                 bitCount, 100))
+    return nullptr;
+  return root;
 }
 
 // Simplify the given expression.
 std::string GeneralSimplifier::simplify(const std::string &expr, bool useZ3) {
+  auto r = simplify(fromText(expr, bitCount), useZ3);
+  return r ? r->toString() : "";
+}
+
+std::shared_ptr<Node> GeneralSimplifier::simplify(const Input &in, bool useZ3) {
   noChangeFingerprint.clear();  // A1: fresh per expression
   if (perf.enabled) {
     linearSeen.clear();  // B-i: fresh per expression
@@ -1055,23 +1173,21 @@ std::string GeneralSimplifier::simplify(const std::string &expr, bool useZ3) {
   // equivalent). If it yields a result, return it immediately — no iterative
   // refactor/substitution search. On "", fall through to the full path.
   if (directEnabled) {
-    std::string direct = simplifyDirect(expr);
-    if (!direct.empty())
+    auto direct = simplifyDirect(in);
+    if (direct)
       return direct;
   }
 
-  std::string result;
-  auto root = parse(expr, bitCount, modRed, true, true);
+  std::shared_ptr<Node> result;
+  auto root = in.parse(modRed);
   if (root != nullptr) {
     simplifySubexpression(root, nullptr);
 
     root->polish();
 
-    std::string simpl = root->toString();
-
-    bool z3ok = !useZ3 || verifyUsingZ3(expr, simpl);
-    if (z3ok && checkVerify(expr, root))
-      result = simpl;
+    bool z3ok = !useZ3 || verifyUsingZ3(in, root);
+    if (z3ok && checkVerify(in, root))
+      result = root;
   }
 
   if (perf.enabled) {
@@ -1123,6 +1239,14 @@ std::string GeneralSimplifier::simplify(const std::string &expr, bool useZ3) {
   }
 
   return result;
+}
+
+std::shared_ptr<Node> simplifyMba(const std::shared_ptr<Node> &expr, int bitCount,
+                                  bool useZ3, bool modRed, int verifBitCount,
+                                  int timeoutSec) {
+  GeneralSimplifier simplifier(bitCount, modRed, verifBitCount, timeoutSec);
+  auto r = simplifier.simplify(GeneralSimplifier::fromTree(expr, bitCount), useZ3);
+  return r ? reparse(*r, bitCount, true) : nullptr;
 }
 
 // Simplify the given expression with the given number of bits.

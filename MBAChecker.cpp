@@ -1,5 +1,232 @@
 #include "MBAChecker.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "MBA/TreeText.h"
+
+using LSiMBA::ExpressionType;
+
+namespace {
+
+using LSiMBA::MBA::PrintedToken;
+
+// MBAChecker's grammar over the tokens Node::toString would write: the same
+// productions and the same verdicts, with a variable or a number one token
+// instead of a run of characters.
+class TokenChecker {
+public:
+  explicit TokenChecker(const std::vector<PrintedToken> &toks) : toks(toks) {}
+
+  bool check() {
+    ExpressionType t;
+    if (!inclusiveDisjunction(t))
+      return false;
+    return pos == toks.size();
+  }
+
+private:
+  const std::vector<PrintedToken> &toks;
+  size_t pos = 0;
+
+  bool isOp(char c, size_t at) const {
+    return at < toks.size() && toks[at].kind == PrintedToken::Op &&
+           toks[at].op == c;
+  }
+  bool isOp(char c) const { return isOp(c, pos); }
+  bool isKind(PrintedToken::Kind k) const {
+    return pos < toks.size() && toks[pos].kind == k;
+  }
+
+  bool chain(char c, ExpressionType &t, bool (TokenChecker::*sub)(ExpressionType &)) {
+    if (!(this->*sub)(t))
+      return false;
+    if (t == ExpressionType::mixed && isOp(c))
+      return false;
+    while (isOp(c)) {
+      ++pos;
+      ExpressionType u;
+      if (!(this->*sub)(u) || u != t)
+        return false;
+    }
+    return true;
+  }
+  bool inclusiveDisjunction(ExpressionType &t) {
+    return chain('|', t, &TokenChecker::exclusiveDisjunction);
+  }
+  bool exclusiveDisjunction(ExpressionType &t) {
+    return chain('^', t, &TokenChecker::conjunction);
+  }
+  bool conjunction(ExpressionType &t) {
+    return chain('&', t, &TokenChecker::sum);
+  }
+
+  bool sum(ExpressionType &t) {
+    if (!product(t))
+      return false;
+    while (isOp('+') || isOp('-')) {
+      ++pos;
+      ExpressionType u;
+      if (!product(u))
+        return false;
+      if (t == ExpressionType::bitwise ||
+          (t != ExpressionType::mixed && u != t))
+        t = ExpressionType::mixed;
+    }
+    return true;
+  }
+
+  bool product(ExpressionType &t) {
+    if (!factor(t))
+      return false;
+    int bitwiseCount = (t != ExpressionType::arithmetic);
+    // A '*' of "**" here is read as a product whose factor starts with the
+    // second '*', which fails.
+    while (isOp('*') || isOp('P')) {
+      if (isOp('P'))
+        return false;
+      ++pos;
+      ExpressionType u;
+      if (!factor(u))
+        return false;
+      if (u != ExpressionType::arithmetic)
+        bitwiseCount += 1;
+      if (t != ExpressionType::mixed && u != t)
+        t = ExpressionType::mixed;
+      if (bitwiseCount > 1)
+        return false;
+    }
+    return true;
+  }
+
+  bool factor(ExpressionType &t) {
+    if (isOp('(')) {
+      ++pos;
+      if (!inclusiveDisjunction(t))
+        return false;
+      if (!isOp(')'))
+        return false;
+      ++pos;
+      return true;
+    }
+    if (isOp('~'))
+      return bitwiseNegated(t);
+    if (isOp('-'))
+      return negative(t);
+    return terminal(t);
+  }
+
+  bool bitwiseNegated(ExpressionType &t) {
+    while (isOp('~'))
+      ++pos;
+    if (isOp('(')) {
+      ++pos;
+      if (!inclusiveDisjunction(t) || t == ExpressionType::mixed)
+        return false;
+      if (!isOp(')'))
+        return false;
+      ++pos;
+      return true;
+    }
+    return terminal(t);
+  }
+
+  bool negative(ExpressionType &t) {
+    while (isOp('-'))
+      ++pos;
+    if (isOp('(')) {
+      ++pos;
+      if (!inclusiveDisjunction(t))
+        return false;
+      if (!isOp(')'))
+        return false;
+      ++pos;
+      if (t == ExpressionType::bitwise)
+        t = ExpressionType::mixed;
+      return true;
+    }
+    if (isOp('~'))
+      return bitwiseNegated(t);
+    terminal(t); // its verdict is not used (as in check_negative_expression)
+    if (t == ExpressionType::bitwise)
+      t = ExpressionType::mixed;
+    return true;
+  }
+
+  bool terminal(ExpressionType &t) {
+    if (isKind(PrintedToken::Var)) {
+      ++pos;
+      t = ExpressionType::bitwise;
+      return true;
+    }
+    if (!isKind(PrintedToken::Num)) {
+      t = ExpressionType::arithmetic;
+      return false;
+    }
+    ++pos;
+    if (isOp('P')) {
+      ++pos;
+      if (isOp('(')) {
+        ++pos;
+        bool valid = inclusiveDisjunction(t);
+        if (t != ExpressionType::arithmetic)
+          return false;
+        if (!valid || !isOp(')')) {
+          t = ExpressionType::arithmetic;
+          return false;
+        }
+        ++pos;
+        t = ExpressionType::arithmetic;
+        return true;
+      }
+      if (isKind(PrintedToken::Num))
+        ++pos; // check_constant's verdict is not used
+      t = ExpressionType::arithmetic;
+      return true;
+    }
+    t = ExpressionType::arithmetic;
+    return true;
+  }
+};
+
+// Whether check_variable reads `s` as one variable: [A-Za-z][A-Za-z0-9_]*.
+bool checkerReadsName(const std::string &s) {
+  auto letter = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  };
+  if (s.empty() || !letter(s[0]))
+    return false;
+  for (char c : s)
+    if (!letter(c) && !(c >= '0' && c <= '9') && c != '_')
+      return false;
+  return true;
+}
+
+} // namespace
+
+namespace LSiMBA {
+
+bool MBAChecker::check_tree(const MBA::Node &n) {
+  std::vector<PrintedToken> toks;
+  bool viaTokens = MBA::printedTokens(n, toks);
+  for (const auto &t : toks)
+    if (t.kind == PrintedToken::Var && !checkerReadsName(*t.name))
+      viaTokens = false;
+  if (!viaTokens)
+    return check_expression(const_cast<MBA::Node &>(n).toString());
+  bool r = TokenChecker(toks).check();
+  if (MBA::textCheckEnabled() &&
+      r != check_expression(const_cast<MBA::Node &>(n).toString())) {
+    fprintf(stderr, "SIMBA_TEXT_CHECK: check_tree differs for %s\n",
+            const_cast<MBA::Node &>(n).toString().c_str());
+    abort();
+  }
+  return r;
+}
+
+} // namespace LSiMBA
+
 namespace LSiMBA {
 
 MBAChecker::MBAChecker() { this->idx = 0; }
