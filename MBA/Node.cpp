@@ -819,7 +819,11 @@ void Node::markLinearConstant() {
 
 void Node::reorderAndDetermineLinearEnd() {
   linearEnd = 0;
-  if (type == NodeType::POWER)
+  // Powers and the non-commutative operators (>> / %) have no linear part
+  // to gather: moving their linear operands to the front swapped them
+  // (((x+5)^12)>>4 became 4>>((x+5)^12)).
+  if (type == NodeType::POWER || type == NodeType::RSHIFT ||
+      type == NodeType::UDIV || type == NodeType::UREM)
     return;
   if (state != NodeState::NONLINEAR && state != NodeState::MIXED) {
     linearEnd = static_cast<int>(children.size());

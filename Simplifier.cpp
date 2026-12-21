@@ -1517,11 +1517,27 @@ void Simplifier::parse_and_replace_variables() {
 
   this->vnumber = this->originalVariables.size();
 
-  // Finally replace the variables by 'X<i>'.
-  for (int i = 0; i < this->vnumber; i++) {
-    replace_all(this->originalExpression, this->originalVariables[i],
-                this->get_vname(i));
+  // Finally replace the variables by 'X<i>', each where the scan found it
+  // whole (replacing one name after the other renamed x inside x1).
+  std::regex word(VarAndConstsRegEx);
+  std::string renamed;
+  size_t last = 0;
+  const std::string &in = this->originalExpression;
+  for (auto it = std::sregex_iterator(in.begin(), in.end(), word);
+       it != std::sregex_iterator(); ++it) {
+    const std::string name = it->str();
+    if (name.front() == '0')
+      continue;
+    auto v = std::lower_bound(this->originalVariables.begin(),
+                              this->originalVariables.end(), name);
+    if (v == this->originalVariables.end() || *v != name)
+      continue;
+    renamed.append(in, last, it->position() - last);
+    renamed += this->get_vname(int(v - this->originalVariables.begin()));
+    last = it->position() + name.size();
   }
+  renamed.append(in, last, std::string::npos);
+  this->originalExpression = renamed;
 }
 
 void Simplifier::init_groupsizes() {

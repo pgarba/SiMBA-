@@ -82,11 +82,16 @@ llvm::Value *castIfNeeded(llvm::Value *V0, llvm::Value *V1,
 int8_t isVariable(const char *c, std::vector<std::string> *VNames) {
   if (VNames == nullptr) report_fatal_error("VNames is nullptr");
 
-  for (int i = 0; i < VNames->size(); i++) {
-    if (strncmp(c, (*VNames)[i].c_str(), (*VNames)[i].size()) == 0) return i;
+  // The longest listed name that starts here: with x and x1 listed, "x1"
+  // is x1 (the first match read it as x followed by 1).
+  int best = -1;
+  for (int i = 0; i < (int)VNames->size(); i++) {
+    const std::string &v = (*VNames)[i];
+    if (strncmp(c, v.c_str(), v.size()) == 0 &&
+        (best == -1 || v.size() > (*VNames)[best].size()))
+      best = i;
   }
-
-  return -1;
+  return best;
 }
 
 int countOperators(std::string &expr) {
@@ -129,6 +134,16 @@ int countOperators(std::string &expr) {
 
 // The token of the operator character c (unary '-', '~' and '!' take their
 // precedence from the token before); false for a character that is not one.
+// A decimal number modulo 2^bitWidth. APInt(bitWidth, str, 10) asserts
+// when the number needs more bits (an LLVM build without assertions wraps
+// it, the same value): read it wide enough, then truncate.
+static llvm::APInt decimalAPInt(unsigned bitWidth, llvm::StringRef str) {
+  unsigned need = unsigned(str.size()) * 4 + 1;
+  if (need <= bitWidth)
+    return llvm::APInt(bitWidth, str, 10);
+  return llvm::APInt(need, str, 10).trunc(bitWidth);
+}
+
 static bool pushOperatorToken(char c, veque::veque<Token> &tokens) {
   Token::Type t = Token::Type::Unknown;
   int precedence = -1;
@@ -519,12 +534,12 @@ void createLLVMReplacement(llvm::Instruction *InsertionPoint,
       } break;
       case Token::Type::Number: {
         if (IntType->isPointerTy()) {
-          APInt APV(64, token.str, 10);
+          APInt APV = decimalAPInt(64, token.str);
           auto CI = llvm::ConstantInt::get(
               Type::getInt64Ty(IntType->getContext()), APV);
           stackAP.push_back(CI);
         } else {
-          APInt APV(IntType->getIntegerBitWidth(), token.str, 10);
+          APInt APV = decimalAPInt(IntType->getIntegerBitWidth(), token.str);
           auto CI = llvm::ConstantInt::get(IntType, APV);
           stackAP.push_back(CI);
         }
@@ -762,7 +777,7 @@ llvm::Function *createLLVMFunction(
         stackAP.push_back(F->getArg(ArgIndex));
       } break;
       case Token::Type::Number: {
-        APInt APV(IntType->getIntegerBitWidth(), token.str, 10);
+        APInt APV = decimalAPInt(IntType->getIntegerBitWidth(), token.str);
         auto CI = llvm::ConstantInt::get(IntType, APV);
         stackAP.push_back(CI);
       } break;
@@ -975,7 +990,7 @@ APInt evalText(std::string expr, llvm::SmallVectorImpl<APInt> &par,
     queue.pop_front();
     switch (token.type) {
       case Token::Type::Number: {
-        APInt APV(BitWidth, token.str, 10);
+        APInt APV = decimalAPInt(BitWidth, token.str);
         stackAP.push_back(APV);
 
       } break;
@@ -1165,7 +1180,7 @@ Program compileExpr(std::string expr, int BitWidth, unsigned NumVars) {
     switch (t.type) {
       case Token::Type::Number:
         st.kind = Step::Const;
-        st.value = APInt(BitWidth, t.str, 10);
+        st.value = decimalAPInt(BitWidth, t.str);
         ++depth;
         break;
       case Token::Type::Variable:

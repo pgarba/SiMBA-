@@ -241,6 +241,11 @@ add_executable(simba_core_exact_test "tests/core_exact_test.cpp")
 target_link_libraries(simba_core_exact_test SiMBACore)
 add_test(NAME SiMBACore_Exact COMMAND simba_core_exact_test)
 
+add_executable(simba_fixes_test "tests/fixes_test.cpp")
+target_link_libraries(simba_fixes_test SiMBACore)
+target_compile_definitions(simba_fixes_test PRIVATE SIMBA_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+add_test(NAME SiMBACore_Fixes COMMAND simba_fixes_test)
+
 if(SIMBA_CORE_ONLY)
     return()
 endif()

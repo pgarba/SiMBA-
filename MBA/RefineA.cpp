@@ -93,6 +93,15 @@ void Node::inspectConstants() {
     inspectConstantsPower();
   else if (type == NodeType::CONSTANT)
     inspectConstantsConstant();
+  else if (type == NodeType::RSHIFT && children.size() == 2 &&
+           children[1]->type == NodeType::CONSTANT &&
+           MBAOps::toLow64(children[1]->constant, bitCount) >=
+               static_cast<std::uint64_t>(bitCount)) {
+    // x >> c with c >= the width is 0 (see eval).
+    children.clear();
+    type = NodeType::CONSTANT;
+    constant = MBAValue(128, 0);
+  }
 }
 
 void Node::inspectConstantsInclDisjunction() {

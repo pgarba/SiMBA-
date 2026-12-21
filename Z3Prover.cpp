@@ -63,44 +63,26 @@ llvm::cl::opt<bool> AcceptUnknown(
 // prover's context and the per-check verdict/budget are per thread.
 thread_local z3::solver *Solver = nullptr;
 
-// Global Z3 context for proveReplacement(). Creating a fresh z3::context per
-// call is expensive (it allocates the Z3 kernel, sorts, etc.); with the QF_BV
-// logic the solve itself is sub-millisecond, so context creation dominates.
-// Cache one context for the whole process, like LLVMParser's Z3CtxGlobal.
-//
-// prove() already handles context switching: if the cached Solver belongs to a
-// different context than the conjecture, it resets the solver. So a global
-// context here is safe even when prove() is also called from LLVMParser with
-// its own Z3CtxGlobal.
-static thread_local z3::context *ProverCtx = nullptr;
-
-// Frees this thread's solver and context when the thread ends (the solver
-// first; one cached for another owner's context is left to that owner).
-struct ProverThreadCleanup {
-  ~ProverThreadCleanup() {
-    if (Solver && ProverCtx && &Solver->ctx() == ProverCtx) {
-      delete Solver;
-      Solver = nullptr;
-    }
-    if (!Solver) {
-      delete ProverCtx;
-      ProverCtx = nullptr;
-    }
-  }
-};
-
-static z3::context &getProverCtx() {
-  static thread_local ProverThreadCleanup Cleanup;
-  (void)Cleanup;
-  if (!ProverCtx)
-    ProverCtx = new z3::context;
-  return *ProverCtx;
-}
-
 void resetZ3Solver() {
   delete Solver;
   Solver = nullptr;
 }
+
+// The context proveReplacement builds one proof's terms in. A fresh one per
+// proof: in a context kept across proofs, a proof near the rlimit came back
+// unknown or unsat depending on the proofs before it (the same proof gave
+// unknown, unknown, unsat in a row), so verdicts depended on the order of
+// the calls. A fresh context costs ~0.2 ms. The cached solver prove() builds
+// for it is dropped with it.
+namespace {
+struct ProofContext {
+  z3::context ctx;
+  ~ProofContext() {
+    if (Solver && &Solver->ctx() == &ctx)
+      resetZ3Solver();
+  }
+};
+} // namespace
 
 void abandonZ3Solver() { Solver = nullptr; }
 
@@ -331,7 +313,8 @@ bool proveReplacement(const LSiMBA::MBA::Tokens &expr0,
                       const LSiMBA::MBA::Tokens &expr1, int BitWidth,
                       std::vector<std::string> &Variables) {
   // As below, with the terms built from the tokens.
-  z3::context &Z3Ctx = getProverCtx();
+  ProofContext Proof;
+  z3::context &Z3Ctx = Proof.ctx;
   std::map<std::string, z3::expr *> VarMap;
   std::map<std::string, llvm::Type *> VarTypes;
   bool Result = false;
@@ -352,10 +335,9 @@ bool proveReplacement(const LSiMBA::MBA::Tokens &expr0,
 
 bool proveReplacement(std::string &expr0, std::string &expr1, int BitWidth,
                       std::vector<std::string> &Variables) {
-  // Use the cached global context (see getProverCtx) instead of creating a
-  // fresh one per call - context creation is expensive and now dominates the
-  // sub-millisecond QF_BV solve.
-  z3::context &Z3Ctx = getProverCtx();
+  // A fresh context per proof (see ProofContext).
+  ProofContext Proof;
+  z3::context &Z3Ctx = Proof.ctx;
 
   // Get Expressions
   std::map<std::string, z3::expr *> VarMap;
@@ -375,14 +357,10 @@ bool proveReplacement(std::string &expr0, std::string &expr1, int BitWidth,
     Result = false;
   }
 
-  // Clean up variables (the z3::expr handles belong to the global context,
-  // which outlives them; dropping the local references is enough).
+  // Clean up variables (before their context goes).
   for (auto v : VarMap) {
     delete v.second;
   }
-
-  // The cached solver now belongs to the global context, which stays alive -
-  // no need to reset it (unlike the old per-call local context).
 
   return Result;
 }

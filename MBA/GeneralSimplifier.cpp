@@ -1004,6 +1004,15 @@ bool GeneralSimplifier::simplifySubexpression(const std::shared_ptr<Node> &node,
     for (auto &c : node->children)
       if (simplifySubexpression(c, node, noRefactor, noSubst))
         changed = true;
+    // The one rewrite of the node itself: a shift by a constant >= the width
+    // is 0 (Node::inspectConstants).
+    if (node->type == NodeType::RSHIFT) {
+      node->inspectConstants();
+      if (node->type == NodeType::CONSTANT) {
+        node->markLinear();
+        return true;
+      }
+    }
     return changed;
   }
 

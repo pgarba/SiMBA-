@@ -102,16 +102,19 @@ struct MBAOps {
   }
 
   // b^e mod 2^bitCount. Mirrors node.py power(x, e, modulus).
+  // b**e mod 2^bitCount by squaring (multiplying e times took ~e steps:
+  // forever for a variable exponent on random 64-bit inputs).
   static std::uint64_t power(std::uint64_t b, std::uint64_t e, int bitCount) {
-    if (b == 1)
-      return 1;
     std::uint64_t r = 1;
-    for (std::uint64_t i = 0; i < e; ++i) {
-      r = reduce(r * b, bitCount);
-      if (r == 0)
-        return 0;
+    b = reduce(b, bitCount);
+    while (e) {
+      if (e & 1)
+        r = reduce(r * b, bitCount);
+      e >>= 1;
+      if (e)
+        b = reduce(b * b, bitCount);
     }
-    return r;
+    return reduce(r, bitCount);
   }
 
   // All-ones mask for the width.

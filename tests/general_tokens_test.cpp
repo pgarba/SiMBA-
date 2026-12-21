@@ -2,11 +2,15 @@
 // expressions: powers, sums of products (the quadratic expansion), a shift
 // whose linear part is its first operand (a regression: the linear part of a
 // shift is the whole shift, as partToString prints it), and checks that the
-// tree entry gives the tree of the text entry's result. The expected results
-// come from the version that built its expressions as strings.
+// tree entry gives the tree of the text entry's result, and that each
+// result is equivalent to its input (the 64-bit rotate result was pinned
+// with its shift operands swapped, 32>>(...), before that was fixed). The
+// expected results come from the version that built its expressions as
+// strings.
 #include "MBA/GeneralSimplifier.h"
 #include "MBA/Parser.h"
 #include "MBA/TreeText.h"
+#include "MBA/Verify.h"
 
 #include <cstdio>
 #include <string>
@@ -49,7 +53,7 @@ static const Pinned kPinned[] = {
     {64, 10, "x*(3*y-(x|y))+2*y*(x&y)"},
     {64, 11, "x*(y+(x|y))+y*(~x&y)-(x&y)**2"},
     {64, 12, "z"},
-    {64, 13, "4294967296*(927377911^227686453+(-1405022862^1552380357+x))|(32>>(-3559496524074931721^-8374700990157146059+(-5540389315097326222^5610100774807237061+x)))"},
+    {64, 13, "4294967296*(927377911^227686453+(-1405022862^1552380357+x))|((-3559496524074931721^-8374700990157146059+(-5540389315097326222^5610100774807237061+x))>>32)"},
     {8, 0, "(x+y)**x"},
     {8, 1, "x+(x+2*y)**3"},
     {8, 2, "(x&y)**2+(x|y)"},
@@ -81,6 +85,12 @@ int main() {
     auto tree = parse(kExprs[p.expr], p.width);
     if (!tree)
       continue;
+    auto result = parse(got, p.width);
+    if (!result || !fastCheckEquivalentParsed(tree, result, p.width)) {
+      std::printf("FAIL not equivalent %s (width %d): %s\n", kExprs[p.expr], p.width,
+                  got.c_str());
+      ++failures;
+    }
     std::string viaText = simplifyMba(tree->toString(), p.width, false, false, -1, 25);
     auto direct = simplifyMba(tree, p.width, false, false, -1, 25);
     auto expected = viaText.empty() ? nullptr : parse(viaText, p.width);

@@ -6,9 +6,9 @@
 // readers' token streams. Covers names one of which is a prefix of another
 // (the text reader splits "x1" into x and 1 when "x" is listed first), names
 // the number normaliser rewrites, shifts, powers and wide constants.
-// The legacy simplifier's text way misreads names one of which is a prefix
-// of another (x1+x gives 1+11*x); its tree way reads them right, so for
-// those only a tree result it accepts is checked (equivalent to the input).
+// Names one of which is a prefix of another were misread by the text reader
+// (x1 read as x followed by 1) and the legacy simplifier's renaming (x
+// renamed inside x1); both read them whole now, and tree and text agree.
 #include "MBA/Parser.h"
 #include "MBA/SemiLinearProver.h"
 #include "MBA/TreeText.h"
@@ -69,14 +69,6 @@ static std::vector<std::string> varsOf(Node &a, Node &b) {
   std::sort(v.begin(), v.end());
   v.erase(std::unique(v.begin(), v.end()), v.end());
   return v;
-}
-
-static bool hasPrefixNames(const std::vector<std::string> &v) {
-  for (auto &a : v)
-    for (auto &b : v)
-      if (a != b && b.compare(0, a.size(), a) == 0)
-        return true;
-  return false;
 }
 
 // The same Z3 AST from the tree and from its text, or both rejected.
@@ -144,12 +136,11 @@ int main() {
     std::shared_ptr<Node> t;
     bool okTree = LSiMBA::Simplifier(c.width, false, a).simplify(t, true, true);
     auto back = out.empty() ? nullptr : parse(out, c.width);
-    if (hasPrefixNames(vars)) {
-      if (okTree && (!t || !fastCheckEquivalentParsed(a, t, c.width)))
-        fail("Simplifier (tree result)", c);
-    } else if (okText != okTree || !sameTree(t.get(), back.get())) {
+    if (okText != okTree || !sameTree(t.get(), back.get()))
       fail("Simplifier", c);
-    }
+    // A result it accepts is right (the misreadings gave x1+x -> 1+11*x).
+    if (okTree && (!t || !fastCheckEquivalentParsed(a, t, c.width)))
+      fail("Simplifier (result)", c);
   }
   printf("\n%d checked, %d failures\n", checked, failures);
   return failures != 0;
