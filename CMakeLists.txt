@@ -237,6 +237,10 @@ add_executable(simba_prove_tree_test "tests/prove_tree_test.cpp")
 target_link_libraries(simba_prove_tree_test SiMBACore)
 add_test(NAME SiMBACore_ProveTree COMMAND simba_prove_tree_test)
 
+add_executable(simba_core_exact_test "tests/core_exact_test.cpp")
+target_link_libraries(simba_core_exact_test SiMBACore)
+add_test(NAME SiMBACore_Exact COMMAND simba_core_exact_test)
+
 if(SIMBA_CORE_ONLY)
     return()
 endif()

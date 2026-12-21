@@ -9,8 +9,8 @@
 // unsigned >> / % operations SiMBA knows. Variables are numbered; the
 // caller keeps the mapping to its own values.
 //
-// The core today exchanges SiMBA's expression syntax internally; this API
-// hides that, so it can become tree-native without changing callers.
+// Inside, the simplifiers work on the same trees (and token lists), so a
+// call prints and parses no text.
 //
 // The selected simplifier is process-global state (SiMBA's --simplifier
 // option), so simplify() is not reentrant across threads.
@@ -141,16 +141,45 @@ struct Options {
   bool parallel = false;
   /// Silence the core's printing to stdout during the call.
   bool quiet = true;
+  /// Only exact results: a Sampled result is decided with
+  /// decideLinearEquivalence (Proven, or Invalid if different), else the
+  /// expression is simplified again with `prove`. A Simplified result is
+  /// then Construction or Proven; anything else comes back Invalid.
+  bool exact = false;
+  /// The general route stops at 16 bits: an expression wider than that
+  /// which does not simplify is simplified at 16 bits (ExprBuilder::import),
+  /// and the candidate, imported back, is used if proveEquivalent proves it
+  /// at the full width (Guarantee::Proven).
+  bool narrowRoute = false;
+  /// Reuse the result of an earlier call on the same expression (the same
+  /// tree up to its printed form) with the same width, route, prove, exact
+  /// and narrowRoute: process-wide, thread-safe, kept until
+  /// clearResultCache() (or until it holds 200000 results, when it starts
+  /// over). Meant for callers that see the same expressions
+  /// again, like a lifter re-lifting a function.
+  bool cache = false;
 };
 
 struct Result {
   Status status = Status::NotSimplified;
   Guarantee guarantee = Guarantee::None;
   Expr expr;
+  /// Milliseconds spent in each step of the call that computed the result:
+  /// the simplifiers, the proof of a Sampled result (`exact`), the 16-bit
+  /// route (`narrowRoute`).
+  struct Times {
+    double simplify = 0, prove = 0, narrow = 0;
+  } times;
+  /// The result came from the cache (`times` are those of the call that
+  /// computed it).
+  bool cached = false;
 };
 
 /// Simplifies `e`. The result uses the same variable numbers.
 Result simplify(const Expr &e, const Options &options = {});
+
+/// Forgets the results Options::cache kept.
+void clearResultCache();
 
 /// Decides `a == b` for all inputs exactly and without a solver when both
 /// are linear MBAs: sums of constant multiples of bitwise terms (~ & | ^ over

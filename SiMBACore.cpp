@@ -8,9 +8,12 @@
 #include "Simplifier.h"
 #include "SimplifierRouter.h"
 
+#include "MBA/TreeText.h"
 #include "MBA/Verify.h"
 #include <z3++.h>
 #include <algorithm>
+#include <chrono>
+#include <unordered_map>
 #include <map>
 #include <optional>
 #include <string>
@@ -367,18 +370,23 @@ Expr rebuild(ExprBuilder &b, const Expr &e,
 // result: `(x >> 3) + y - ((x >> 3) & y)` simplifies to `(x >> 3) | y`.
 // (Passed on as they are, the general route rewrote them into bit-index
 // notation its own parser rejects.)
-Result simplify(const Expr &e, const Options &options) {
+static Result simplifyOnce(const Expr &e, const Options &options) {
   if (!e || e.bitWidth() == 0 || e.bitWidth() > 64)
     return simplifyRoute(e, options);
   ExprBuilder b(e.bitWidth());
   unsigned first = variableBound(e), next = first;
-  std::map<std::string, unsigned> index;
+  // Keyed by the subterm's printed form, as tokens.
+  std::unordered_map<LSiMBA::MBA::Tokens, unsigned, LSiMBA::MBA::TextHash,
+                     LSiMBA::MBA::TextEqual>
+      index;
   std::vector<Expr> opaque;
   Expr abstracted = rebuild(b, e, [&](const Expr &x) -> Expr {
     if (x.kind() != Kind::LShr && x.kind() != Kind::UDiv &&
         x.kind() != Kind::URem)
       return Expr();
-    auto [it, fresh] = index.try_emplace(x.str(), next);
+    LSiMBA::MBA::Tokens key;
+    LSiMBA::MBA::treeTokens(*x.raw(), key);
+    auto [it, fresh] = index.try_emplace(std::move(key), next);
     if (fresh) {
       opaque.push_back(x);
       ++next;
@@ -396,6 +404,128 @@ Result simplify(const Expr &e, const Options &options) {
       return opaque[x.variable() - first];
     return Expr();
   });
+  return r;
+}
+
+namespace {
+// Options::cache: results by width, the options that change them and the
+// expression's tokens.
+struct CacheKey {
+  unsigned width;
+  unsigned flags;
+  LSiMBA::MBA::Tokens expr;
+  bool operator==(const CacheKey &o) const {
+    return width == o.width && flags == o.flags &&
+           LSiMBA::MBA::sameText(expr, o.expr);
+  }
+};
+struct CacheKeyHash {
+  size_t operator()(const CacheKey &k) const {
+    return LSiMBA::MBA::hashText(k.expr) ^ (size_t(k.width) * 0x9e3779b97f4a7c15ull) ^
+           (size_t(k.flags) << 7);
+  }
+};
+std::mutex &cacheMutex() {
+  static std::mutex m;
+  return m;
+}
+std::unordered_map<CacheKey, Result, CacheKeyHash> &resultCache() {
+  static std::unordered_map<CacheKey, Result, CacheKeyHash> c;
+  return c;
+}
+
+bool isExact(const Result &r) {
+  return r.guarantee == Guarantee::Construction ||
+         r.guarantee == Guarantee::Proven;
+}
+} // namespace
+
+void clearResultCache() {
+  std::lock_guard<std::mutex> g(cacheMutex());
+  resultCache().clear();
+}
+
+Result simplify(const Expr &e, const Options &options) {
+  if (!options.exact && !options.narrowRoute && !options.cache)
+    return simplifyOnce(e, options);
+
+  CacheKey key;
+  bool useCache = options.cache && e;
+  if (useCache) {
+    key.width = e.bitWidth();
+    key.flags = unsigned(options.route) | unsigned(options.prove) << 4 |
+                unsigned(options.exact) << 5 | unsigned(options.narrowRoute) << 6;
+    LSiMBA::MBA::treeTokens(*e.raw(), key.expr);
+    std::lock_guard<std::mutex> g(cacheMutex());
+    auto it = resultCache().find(key);
+    if (it != resultCache().end()) {
+      Result r = it->second;
+      r.cached = true;
+      return r;
+    }
+  }
+
+  using Clock = std::chrono::steady_clock;
+  auto ms = [](Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  Options once = options;
+  once.exact = once.narrowRoute = once.cache = false;
+
+  auto t0 = Clock::now();
+  Result r = simplifyOnce(e, once);
+  auto t1 = Clock::now();
+  Result::Times times;
+  times.simplify = ms(t0, t1);
+
+  if (options.exact && r.status == Status::Simplified &&
+      r.guarantee == Guarantee::Sampled) {
+    if (auto same = decideLinearEquivalence(e, r.expr)) {
+      if (*same) {
+        r.guarantee = Guarantee::Proven;
+      } else {
+        r.status = Status::Invalid;
+        r.guarantee = Guarantee::None;
+      }
+    } else {
+      Options prove = once;
+      prove.prove = true;
+      r = simplifyOnce(e, prove);
+    }
+    times.prove = ms(t1, Clock::now());
+  }
+
+  if (options.narrowRoute && e && r.status != Status::Simplified &&
+      e.bitWidth() > 16) {
+    auto t2 = Clock::now();
+    ExprBuilder narrow(16);
+    Options at16 = once;
+    at16.prove = false; // the candidate is proven at the full width
+    Result r16 = simplifyOnce(narrow.import(e), at16);
+    if (r16.status == Status::Simplified) {
+      ExprBuilder wide(e.bitWidth());
+      Expr candidate = wide.import(r16.expr);
+      if (proveEquivalent(e, candidate)) {
+        r.status = Status::Simplified;
+        r.guarantee = Guarantee::Proven;
+        r.expr = candidate;
+      }
+    }
+    times.narrow = ms(t2, Clock::now());
+  }
+
+  if (options.exact && r.status == Status::Simplified && !isExact(r)) {
+    r.status = Status::Invalid;
+    r.guarantee = Guarantee::None;
+  }
+  r.times = times;
+
+  if (useCache) {
+    std::lock_guard<std::mutex> g(cacheMutex());
+    if (resultCache().size() > 200000)
+      resultCache().clear();
+    resultCache().emplace(std::move(key), r);
+  }
   return r;
 }
 

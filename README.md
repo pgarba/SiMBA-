@@ -58,6 +58,18 @@ simba::Expr candidate = b64.import(r.expr);
 bool ok = simba::proveEquivalent(mba64, candidate);
 ```
 
+Callers that may use only exact results can let `simplify` do these steps:
+
+```c++
+simba::Options o;
+o.exact = true;       // Sampled results are decided exactly or proven with Z3
+o.narrowRoute = true; // wider than 16 bits: a 16-bit candidate, proven
+o.cache = true;       // the same expression again: the stored result
+simba::Result r = simba::simplify(mba64, o);
+// r.status == Simplified implies r.guarantee is Construction or Proven;
+// r.times has the milliseconds of each step, r.cached says it was stored.
+```
+
 Build only the core (e.g. from another project):
 
 ```
